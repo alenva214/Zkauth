@@ -1,4 +1,7 @@
 import os,tempfile,unittest
+os.environ.pop('DATABASE_URL',None)
+os.environ.pop('RENDER',None)
+os.environ['ZKAUTH_ORIGIN']='https://localhost:5000'
 folder=tempfile.TemporaryDirectory();os.environ['ZKAUTH_DB']=folder.name+'/test.db'
 from app import app,G,N,mul,hx,db
 class Tests(unittest.TestCase):
