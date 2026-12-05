@@ -58,7 +58,7 @@ $('generate')?.addEventListener('click',async()=>{
   const p=await api('start',{mode:'login',name,R});
   if(!/^[0-9a-f]{64}$/.test(p.c)||!Number.isFinite(p.remaining_ms))throw Error('Invalid challenge');
   const c=BigInt('0x'+p.c);if(c<=0n||c>=N)throw Error('Invalid challenge');
-  pending={k,c,id:p.id,name,deadline:sent+Math.min(60000,p.remaining_ms)};k=0n;
+  pending={k,c,id:p.id,deadline:sent+Math.min(60000,p.remaining_ms)};k=0n;
   $('challenge-panel').hidden=false;$('commitment').textContent=R.join(' / ');$('challenge-value').textContent=p.c;
   $('key').disabled=false;$('login').disabled=false;$('generate').disabled=false;
   $('status').textContent='Challenge issued. Select your key and verify before time expires.';
@@ -69,7 +69,7 @@ $('login')?.addEventListener('click',async()=>{
  if(busy||!pending)return;
  if(performance.now()>=pending.deadline){tick();return;}
  const f=$('key').files[0];if(!f||f.size!==32){$('status').textContent='Select a 32-byte ZKAuth key file.';return;}
- if(f.name!==pending.name+'.zkey'){$('status').textContent='Key filename must exactly match '+pending.name+'.zkey';return;}
+
  busy=true;$('login').disabled=true;$('generate').disabled=true;$('key').disabled=true;
  let bytes=null,d=0n;
  try{
