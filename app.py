@@ -1,0 +1,152 @@
+import os, sqlite3, secrets, time, re
+from flask import Flask, request, session, jsonify, render_template, redirect, url_for
+from werkzeug.middleware.proxy_fix import ProxyFix
+from contextlib import contextmanager
+from datetime import datetime, timezone
+P=2**256-2**32-977
+N=0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
+G=(0x79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798,0x483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8)
+def add(a,b):
+ if a is None:return b
+ if b is None:return a
+ x,y=a; u,v=b
+ if x==u and (y+v)%P==0:return None
+ m=((3*x*x)*pow(2*y,-1,P) if a==b else (v-y)*pow(u-x,-1,P))%P
+ z=(m*m-x-u)%P
+ return z,(m*(x-z)-y)%P
+def mul(k,a):
+ r=None
+ while k:
+  if k&1:r=add(r,a)
+  a=add(a,a);k>>=1
+ return r
+def scalar(v,limit):
+ if not isinstance(v,str) or not re.fullmatch('[0-9a-f]{64}',v):raise ValueError()
+ x=int(v,16)
+ if x>=limit:raise ValueError()
+ return x
+def point(v):
+ if not isinstance(v,list) or len(v)!=2:raise ValueError()
+ x,y=[scalar(t,P) for t in v]
+ if (y*y-x*x*x-7)%P:raise ValueError()
+ return x,y
+def hx(x):return f'{x:064x}'
+app=Flask(__name__)
+ON_RENDER=os.environ.get('RENDER')=='true'
+if ON_RENDER and not os.environ.get('ZKAUTH_SECRET'): raise RuntimeError('ZKAUTH_SECRET required')
+app.secret_key=os.environ.get('ZKAUTH_SECRET') or secrets.token_hex(32)
+if ON_RENDER: app.wsgi_app=ProxyFix(app.wsgi_app,x_for=1,x_proto=1)
+app.config.update(MAX_CONTENT_LENGTH=8192,SESSION_COOKIE_HTTPONLY=True,SESSION_COOKIE_SECURE=True,SESSION_COOKIE_SAMESITE='Strict',PERMANENT_SESSION_LIFETIME=1800)
+ORIGIN=os.environ.get('ZKAUTH_ORIGIN') or os.environ.get('RENDER_EXTERNAL_URL') or 'https://localhost:5000'
+DB=os.environ.get('ZKAUTH_DB','zkauth.db')
+os.umask(0o077)
+os.makedirs(os.path.dirname(os.path.abspath(DB)),exist_ok=True)
+@contextmanager
+def db():
+ c=sqlite3.connect(DB,timeout=10);c.row_factory=sqlite3.Row
+ try:
+  with c: yield c
+ finally: c.close()
+with db() as c:
+ c.execute('PRAGMA journal_mode=WAL')
+ c.executescript('CREATE TABLE IF NOT EXISTS users(name TEXT PRIMARY KEY,x TEXT,y TEXT); CREATE TABLE IF NOT EXISTS proofs(id TEXT PRIMARY KEY,sid TEXT,mode TEXT,name TEXT,x TEXT,y TEXT,rx TEXT,ry TEXT,c TEXT,expires REAL); CREATE TABLE IF NOT EXISTS rates(ip TEXT,t REAL); CREATE INDEX IF NOT EXISTS rates_idx ON rates(ip,t); CREATE TABLE IF NOT EXISTS auth_sessions(sid TEXT PRIMARY KEY,name TEXT NOT NULL,expires REAL NOT NULL); CREATE TABLE IF NOT EXISTS activity(name TEXT NOT NULL,t REAL NOT NULL,event TEXT NOT NULL); CREATE INDEX IF NOT EXISTS activity_idx ON activity(name,t); CREATE TABLE IF NOT EXISTS notes(name TEXT PRIMARY KEY,body TEXT NOT NULL);')
+@app.after_request
+def headers(r):
+ r.headers.update({'Content-Security-Policy':"default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','Permissions-Policy':'camera=(), microphone=(), geolocation=()'})
+ if ON_RENDER: r.headers['Strict-Transport-Security']='max-age=31536000'
+ return r
+@app.before_request
+def guard():
+ if request.method=='POST':
+  if request.headers.get('Origin')!=ORIGIN or not request.is_json or not session.get('sid') or request.headers.get('X-CSRF-Token')!=session.get('csrf'):return jsonify(error='Request rejected'),403
+  with db() as c:
+   c.execute('BEGIN IMMEDIATE'); now=time.time();c.execute('DELETE FROM rates WHERE t<?',(now-60,));ip=request.remote_addr or ''
+   if c.execute('SELECT count(*) FROM rates WHERE ip=?',(ip,)).fetchone()[0]>=30:return jsonify(error='Rate limit; retry later'),429
+   c.execute('INSERT INTO rates VALUES (?,?)',(ip,now))
+def current_user():
+ sid=session.get('sid')
+ if not sid:return None
+ with db() as c:
+  r=c.execute('SELECT name FROM auth_sessions WHERE sid=? AND expires>?',(sid,time.time())).fetchone()
+ return r['name'] if r else None
+@app.get('/healthz')
+def health():
+ with db() as c:c.execute('SELECT 1').fetchone()
+ return 'ok'
+@app.get('/')
+def index():
+ if current_user():return redirect(url_for('dashboard'))
+ if 'sid' not in session:session['sid']=secrets.token_hex(32);session['csrf']=secrets.token_hex(32)
+ return render_template('index.html',csrf=session['csrf'],user='')
+@app.post('/api/start')
+def start():
+ try:
+  j=request.get_json(); name=j['name'];mode=j['mode']; R=point(j['R'])
+  if not isinstance(name,str) or not re.fullmatch('[a-zA-Z0-9_]{3,32}',name) or mode not in ('register','login'):raise ValueError()
+  name=name.lower()
+  with db() as c:
+   c.execute('BEGIN IMMEDIATE');c.execute('DELETE FROM proofs WHERE expires<?',(time.time(),));u=c.execute('SELECT * FROM users WHERE name=?',(name,)).fetchone()
+   if mode=='register':
+    if u:return jsonify(error='Username unavailable'),409
+    Q=point(j['Q'])
+   else:
+    if not u:return jsonify(error='Authentication failed'),401
+    Q=point([u['x'],u['y']])
+   c.execute('DELETE FROM proofs WHERE sid=?',(session['sid'],))
+   pid=secrets.token_hex(32);challenge=secrets.randbelow(N-1)+1
+   c.execute('INSERT INTO proofs VALUES (?,?,?,?,?,?,?,?,?,?)',(pid,session['sid'],mode,name,*map(hx,Q),*map(hx,R),hx(challenge),time.time()+60))
+  return jsonify(id=pid,c=hx(challenge))
+ except (ValueError,KeyError,TypeError):return jsonify(error='Invalid input'),400
+@app.post('/api/finish')
+def finish():
+ j=request.get_json()
+ if not isinstance(j,dict) or not isinstance(j.get('id'),str):return jsonify(error='Invalid input'),400
+ with db() as c:
+  c.execute('BEGIN IMMEDIATE');r=c.execute('SELECT * FROM proofs WHERE id=? AND sid=?',(j['id'],session['sid'])).fetchone()
+  if not r:return jsonify(error='Invalid or consumed proof'),401
+  c.execute('DELETE FROM proofs WHERE id=?',(r['id'],))
+ # commit consumption before verification, including invalid responses
+ try:
+  s=scalar(j['s'],N);Q=point([r['x'],r['y']]);R=point([r['rx'],r['ry']]);challenge=scalar(r['c'],N)
+  if r['expires']<time.time() or mul(s,G)!=add(R,mul(challenge,Q)):raise ValueError()
+ except (ValueError,KeyError,TypeError):return jsonify(error='Authentication failed'),401
+ if r['mode']=='register':
+  try:
+   with db() as c:c.execute('INSERT INTO users VALUES (?,?,?)',(r['name'],r['x'],r['y']))
+  except sqlite3.IntegrityError:return jsonify(error='Username unavailable'),409
+ else:
+  old=session['sid'];new=secrets.token_hex(32)
+  with db() as c:
+   c.execute('DELETE FROM auth_sessions WHERE sid=? OR expires<=?',(old,time.time()))
+   c.execute('INSERT INTO auth_sessions VALUES (?,?,?)',(new,r['name'],time.time()+1800))
+   c.execute('INSERT INTO activity VALUES (?,?,?)',(r['name'],time.time(),'Successful login'))
+  session.clear();session['sid']=new;session['csrf']=secrets.token_hex(32);session.permanent=True
+ return jsonify(ok=True)
+@app.post('/api/logout')
+def logout():
+ with db() as c:
+  c.execute('DELETE FROM proofs WHERE sid=?',(session['sid'],))
+  c.execute('DELETE FROM auth_sessions WHERE sid=?',(session['sid'],))
+ session.clear();return jsonify(ok=True)
+@app.get('/api/account')
+def account():
+ user=current_user()
+ if not user:return jsonify(error='Unauthorized'),401
+ return jsonify(user=user)
+@app.get('/dashboard')
+def dashboard():
+ user=current_user()
+ if not user:return redirect(url_for('index'))
+ with db() as c:
+  note=c.execute('SELECT body FROM notes WHERE name=?',(user,)).fetchone()
+  events=c.execute('SELECT t,event FROM activity WHERE name=? ORDER BY t DESC LIMIT 10',(user,)).fetchall()
+ return render_template('dashboard.html',user=user,csrf=session['csrf'],note=note['body'] if note else '',events=[(datetime.fromtimestamp(e['t'],timezone.utc).strftime('%Y-%m-%d %H:%M UTC'),e['event']) for e in events])
+@app.post('/api/note')
+def note():
+ user=current_user()
+ if not user:return jsonify(error='Unauthorized'),401
+ j=request.get_json();body=j.get('body') if isinstance(j,dict) else None
+ if not isinstance(body,str) or len(body)>2000:return jsonify(error='Invalid note'),400
+ with db() as c:c.execute('INSERT INTO notes VALUES (?,?) ON CONFLICT(name) DO UPDATE SET body=excluded.body',(user,body))
+ return jsonify(ok=True)
+if __name__=='__main__':app.run(host='127.0.0.1',port=5000,ssl_context='adhoc',debug=False)
