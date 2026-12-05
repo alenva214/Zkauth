@@ -7,35 +7,12 @@ from flask import Flask, request, session, jsonify, render_template, redirect, u
 from werkzeug.middleware.proxy_fix import ProxyFix
 from contextlib import contextmanager
 from datetime import datetime, timezone
-P=2**256-2**32-977
-N=0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
-G=(0x79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798,0x483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8)
-def add(a,b):
- if a is None:return b
- if b is None:return a
- x,y=a; u,v=b
- if x==u and (y+v)%P==0:return None
- m=((3*x*x)*pow(2*y,-1,P) if a==b else (v-y)*pow(u-x,-1,P))%P
- z=(m*m-x-u)%P
- return z,(m*(x-z)-y)%P
-def mul(k,a):
- r=None
- while k:
-  if k&1:r=add(r,a)
-  a=add(a,a);k>>=1
- return r
-def scalar(v,limit):
- if not isinstance(v,str) or not re.fullmatch('[0-9a-f]{64}',v):raise ValueError()
- x=int(v,16)
- if x>=limit:raise ValueError()
- return x
-def point(v):
- if not isinstance(v,list) or len(v)!=2:raise ValueError()
- x,y=[scalar(t,P) for t in v]
- if (y*y-x*x*x-7)%P:raise ValueError()
- return x,y
-def hx(x):return f'{x:064x}'
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey, Ed25519PrivateKey
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 app=Flask(__name__)
+app.config['SESSION_COOKIE_NAME']='keysign_session'
+DUMMY=Ed25519PrivateKey.generate().public_key().public_bytes(Encoding.Raw,PublicFormat.Raw).hex()
 ON_RENDER=os.environ.get('RENDER')=='true'
 if ON_RENDER and not os.environ.get('ZKAUTH_SECRET'): raise RuntimeError('ZKAUTH_SECRET required')
 app.secret_key=os.environ.get('ZKAUTH_SECRET') or secrets.token_hex(32)
@@ -62,7 +39,7 @@ class PostgresConnection:
  def __init__(self,c): self.c=c
  def execute(self,sql,params=()):
   if sql=='BEGIN IMMEDIATE':
-   # Serialize short write transactions to preserve single-use proofs and rate limits.
+   # Serialize short write transactions to preserve single-use ed_proofs and rate limits.
    return self.c.execute('SELECT pg_advisory_xact_lock(81273491)')
   return self.c.execute(sql.replace('?', '%s'),params)
  def executescript(self,sql):
@@ -85,14 +62,14 @@ with db() as c:
   c.execute('CREATE SCHEMA IF NOT EXISTS zkauth')
   c.execute('REVOKE ALL ON SCHEMA zkauth FROM PUBLIC')
  else: c.execute('PRAGMA journal_mode=WAL')
- c.executescript('CREATE TABLE IF NOT EXISTS users(name TEXT PRIMARY KEY,x TEXT,y TEXT); CREATE TABLE IF NOT EXISTS proofs(id TEXT PRIMARY KEY,sid TEXT,mode TEXT,name TEXT,x TEXT,y TEXT,rx TEXT,ry TEXT,c TEXT,expires DOUBLE PRECISION); CREATE TABLE IF NOT EXISTS rates(ip TEXT,t DOUBLE PRECISION); CREATE INDEX IF NOT EXISTS rates_idx ON rates(ip,t); CREATE TABLE IF NOT EXISTS auth_sessions(sid TEXT PRIMARY KEY,name TEXT NOT NULL,expires DOUBLE PRECISION NOT NULL); CREATE TABLE IF NOT EXISTS activity(name TEXT NOT NULL,t DOUBLE PRECISION NOT NULL,event TEXT NOT NULL); CREATE INDEX IF NOT EXISTS activity_idx ON activity(name,t); CREATE TABLE IF NOT EXISTS notes(name TEXT PRIMARY KEY,body TEXT NOT NULL);')
+ c.executescript('CREATE TABLE IF NOT EXISTS ed_users(name TEXT PRIMARY KEY,public_key TEXT NOT NULL); CREATE TABLE IF NOT EXISTS ed_proofs(id TEXT PRIMARY KEY,sid TEXT,mode TEXT,name TEXT,public_key TEXT,message TEXT,expires DOUBLE PRECISION); CREATE TABLE IF NOT EXISTS rates(ip TEXT,t DOUBLE PRECISION); CREATE INDEX IF NOT EXISTS rates_idx ON rates(ip,t); CREATE TABLE IF NOT EXISTS ed_sessions(sid TEXT PRIMARY KEY,name TEXT NOT NULL,expires DOUBLE PRECISION NOT NULL); CREATE TABLE IF NOT EXISTS ed_activity(name TEXT NOT NULL,t DOUBLE PRECISION NOT NULL,event TEXT NOT NULL); CREATE INDEX IF NOT EXISTS activity_idx ON ed_activity(name,t); CREATE TABLE IF NOT EXISTS ed_legacy_notes(name TEXT PRIMARY KEY,body TEXT NOT NULL);')
 with db() as c:
  c.execute('BEGIN IMMEDIATE')
- c.execute('CREATE TABLE IF NOT EXISTS user_notes(id TEXT PRIMARY KEY, name TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL, created DOUBLE PRECISION NOT NULL, updated DOUBLE PRECISION NOT NULL)')
- c.execute('CREATE TABLE IF NOT EXISTS registration_grants(sid TEXT PRIMARY KEY, name TEXT NOT NULL, token TEXT NOT NULL, expires DOUBLE PRECISION NOT NULL)')
- c.execute('CREATE INDEX IF NOT EXISTS user_notes_owner ON user_notes(name,updated)')
- c.execute("INSERT INTO user_notes SELECT 'legacy-' || name,name,'Previous note',body,0,0 FROM notes WHERE body<>'' ON CONFLICT(id) DO NOTHING")
- c.execute("DELETE FROM notes WHERE body<>''")
+ c.execute('CREATE TABLE IF NOT EXISTS ed_notes(id TEXT PRIMARY KEY, name TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL, created DOUBLE PRECISION NOT NULL, updated DOUBLE PRECISION NOT NULL)')
+ c.execute('CREATE TABLE IF NOT EXISTS ed_grants(sid TEXT PRIMARY KEY, name TEXT NOT NULL, token TEXT NOT NULL, expires DOUBLE PRECISION NOT NULL)')
+ c.execute('CREATE INDEX IF NOT EXISTS user_notes_owner ON ed_notes(name,updated)')
+ c.execute("INSERT INTO ed_notes SELECT 'legacy-' || name,name,'Previous note',body,0,0 FROM ed_legacy_notes WHERE body<>'' ON CONFLICT(id) DO NOTHING")
+ c.execute("DELETE FROM ed_legacy_notes WHERE body<>''")
 @app.after_request
 def headers(r):
  r.headers.update({'Content-Security-Policy':"default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','Permissions-Policy':'camera=(), microphone=(), geolocation=()'})
@@ -112,7 +89,7 @@ def current_user():
  sid=session.get('sid')
  if not sid:return None
  with db() as c:
-  r=c.execute('SELECT name FROM auth_sessions WHERE sid=? AND expires>?',(sid,time.time())).fetchone()
+  r=c.execute('SELECT name FROM ed_sessions WHERE sid=? AND expires>?',(sid,time.time())).fetchone()
  return r['name'] if r else None
 @app.get('/healthz')
 def health():
@@ -137,69 +114,72 @@ def register_check():
  if not verify_captcha(j.get('captcha')):return jsonify(error='Human verification failed. Please retry.'),403
  with db() as c:
   c.execute('BEGIN IMMEDIATE')
-  c.execute('DELETE FROM registration_grants WHERE expires<=? OR sid=?',(time.time(),session['sid']))
-  if c.execute('SELECT name FROM users WHERE name=?',(name,)).fetchone():return jsonify(error='Username already taken. Choose another username.'),409
+  c.execute('DELETE FROM ed_grants WHERE expires<=? OR sid=?',(time.time(),session['sid']))
+  if c.execute('SELECT name FROM ed_users WHERE name=?',(name,)).fetchone():return jsonify(error='Username already taken. Choose another username.'),409
   grant=secrets.token_hex(32)
-  c.execute('INSERT INTO registration_grants VALUES (?,?,?,?)',(session['sid'],name,grant,time.time()+120))
+  c.execute('INSERT INTO ed_grants VALUES (?,?,?,?)',(session['sid'],name,grant,time.time()+120))
  return jsonify(ok=True,grant=grant)
 @app.post('/api/start')
 def start():
  try:
-  j=request.get_json(); name=j['name'];mode=j['mode']; R=point(j['R'])
+  j=request.get_json();name=j['name'];mode=j['mode']
   if not isinstance(name,str) or not re.fullmatch('[a-zA-Z0-9_]{3,32}',name) or mode not in ('register','login'):raise ValueError()
   with db() as c:
-   c.execute('BEGIN IMMEDIATE');c.execute('DELETE FROM proofs WHERE expires<?',(time.time(),))
+   c.execute('BEGIN IMMEDIATE')
+   c.execute('DELETE FROM ed_proofs WHERE expires<=?',(time.time(),))
    if mode=='register':
     grant=j.get('grant')
-    if not isinstance(grant,str):return jsonify(error='Human verification required'),403
-    row=c.execute('SELECT token FROM registration_grants WHERE sid=? AND name=? AND expires>?',(session['sid'],name,time.time())).fetchone()
-    if not row or not secrets.compare_digest(row['token'],grant):return jsonify(error='Human verification required'),403
-    c.execute('DELETE FROM registration_grants WHERE sid=?',(session['sid'],))
-    u=c.execute('SELECT * FROM users WHERE name=?',(name,)).fetchone()
-    if u:return jsonify(error='Username already taken. Choose another username.'),409
-    Q=point(j['Q'])
+    row=c.execute('SELECT token FROM ed_grants WHERE sid=? AND name=? AND expires>?',(session['sid'],name,time.time())).fetchone()
+    if not row or not isinstance(grant,str) or not secrets.compare_digest(row['token'],grant):return jsonify(error='Human verification required'),403
+    c.execute('DELETE FROM ed_grants WHERE sid=?',(session['sid'],))
+    if c.execute('SELECT name FROM ed_users WHERE name=?',(name,)).fetchone():return jsonify(error='Username already taken. Choose another username.'),409
+    public=j['public_key']
+    if not isinstance(public,str) or not re.fullmatch('[0-9a-f]{64}',public):raise ValueError()
+    Ed25519PublicKey.from_public_bytes(bytes.fromhex(public))
    else:
-    u=c.execute('SELECT * FROM users WHERE name=?',(name,)).fetchone()
-    Q=point([u['x'],u['y']]) if u else G
-    if not u: mode='dummy'
-   c.execute('DELETE FROM proofs WHERE sid=?',(session['sid'],))
-   pid=secrets.token_hex(32);challenge=secrets.randbelow(N-1)+1
+    u=c.execute('SELECT public_key FROM ed_users WHERE name=?',(name,)).fetchone()
+    public=u['public_key'] if u else DUMMY
+    if not u:mode='dummy'
+   c.execute('DELETE FROM ed_proofs WHERE sid=?',(session['sid'],))
+   pid=secrets.token_hex(32)
+   message=json.dumps(['KeySign-Ed25519-v1',ORIGIN,j['mode'],name,pid,secrets.token_hex(32)],separators=(',',':'))
    expires=time.time()+60
-   c.execute('INSERT INTO proofs VALUES (?,?,?,?,?,?,?,?,?,?)',(pid,session['sid'],mode,name,*map(hx,Q),*map(hx,R),hx(challenge),expires))
-  return jsonify(id=pid,c=hx(challenge),remaining_ms=max(0,int((expires-time.time())*1000)))
+   c.execute('INSERT INTO ed_proofs VALUES (?,?,?,?,?,?,?)',(pid,session['sid'],mode,name,public,message,expires))
+  return jsonify(id=pid,message=message,remaining_ms=max(0,int((expires-time.time())*1000)))
  except (ValueError,KeyError,TypeError):return jsonify(error='Invalid input'),400
 @app.post('/api/finish')
 def finish():
  j=request.get_json()
  if not isinstance(j,dict) or not isinstance(j.get('id'),str):return jsonify(error='Invalid input'),400
  with db() as c:
-  c.execute('BEGIN IMMEDIATE');r=c.execute('SELECT * FROM proofs WHERE id=? AND sid=?',(j['id'],session['sid'])).fetchone()
-  if not r:return jsonify(error='Invalid or consumed proof'),401
-  c.execute('DELETE FROM proofs WHERE id=?',(r['id'],))
- # commit consumption before verification, including invalid responses
+  c.execute('BEGIN IMMEDIATE')
+  r=c.execute('SELECT * FROM ed_proofs WHERE id=? AND sid=?',(j['id'],session['sid'])).fetchone()
+  if not r:return jsonify(error='Invalid or consumed challenge'),401
+  c.execute('DELETE FROM ed_proofs WHERE id=?',(r['id'],))
+ if r['expires']<=time.time():return jsonify(error='Challenge expired. Generate a new challenge.'),401
  try:
-  s=scalar(j['s'],N);Q=point([r['x'],r['y']]);R=point([r['rx'],r['ry']]);challenge=scalar(r['c'],N)
-  if r['expires']<=time.time():return jsonify(error='Challenge expired. Generate a new challenge.'),401
-  valid=mul(s,G)==add(R,mul(challenge,Q))
-  if not valid or r['mode']=='dummy':raise ValueError()
- except (ValueError,KeyError,TypeError):return jsonify(error='Authentication failed'),401
+  sig=j['signature']
+  if not isinstance(sig,str) or not re.fullmatch('[0-9a-f]{128}',sig):raise ValueError()
+  Ed25519PublicKey.from_public_bytes(bytes.fromhex(r['public_key'])).verify(bytes.fromhex(sig),r['message'].encode('utf-8'))
+  if r['mode']=='dummy':raise ValueError()
+ except (InvalidSignature,ValueError,KeyError,TypeError):return jsonify(error='Authentication failed'),401
  if r['mode']=='register':
   try:
-   with db() as c:c.execute('INSERT INTO users VALUES (?,?,?)',(r['name'],r['x'],r['y']))
+   with db() as c:c.execute('INSERT INTO ed_users VALUES (?,?)',(r['name'],r['public_key']))
   except (sqlite3.IntegrityError,psycopg.errors.UniqueViolation):return jsonify(error='Username already taken. Choose another username.'),409
  else:
   old=session['sid'];new=secrets.token_hex(32)
   with db() as c:
-   c.execute('DELETE FROM auth_sessions WHERE sid=? OR expires<=?',(old,time.time()))
-   c.execute('INSERT INTO auth_sessions VALUES (?,?,?)',(new,r['name'],time.time()+1800))
-   c.execute('INSERT INTO activity VALUES (?,?,?)',(r['name'],time.time(),'Successful login'))
+   c.execute('DELETE FROM ed_sessions WHERE sid=? OR expires<=?',(old,time.time()))
+   c.execute('INSERT INTO ed_sessions VALUES (?,?,?)',(new,r['name'],time.time()+1800))
+   c.execute('INSERT INTO ed_activity VALUES (?,?,?)',(r['name'],time.time(),'Successful login'))
   session.clear();session['sid']=new;session['csrf']=secrets.token_hex(32);session.permanent=True
  return jsonify(ok=True)
 @app.post('/api/logout')
 def logout():
  with db() as c:
-  c.execute('DELETE FROM proofs WHERE sid=?',(session['sid'],))
-  c.execute('DELETE FROM auth_sessions WHERE sid=?',(session['sid'],))
+  c.execute('DELETE FROM ed_proofs WHERE sid=?',(session['sid'],))
+  c.execute('DELETE FROM ed_sessions WHERE sid=?',(session['sid'],))
  session.clear();return jsonify(ok=True)
 @app.get('/api/account')
 def account():
@@ -215,8 +195,8 @@ def dashboard():
  user=current_user()
  if not user:return redirect('/login')
  with db() as c:
-  notes=c.execute('SELECT * FROM user_notes WHERE name=? ORDER BY updated DESC,id',(user,)).fetchall()
-  events=c.execute('SELECT t,event FROM activity WHERE name=? ORDER BY t DESC LIMIT 10',(user,)).fetchall()
+  notes=c.execute('SELECT * FROM ed_notes WHERE name=? ORDER BY updated DESC,id',(user,)).fetchall()
+  events=c.execute('SELECT t,event FROM ed_activity WHERE name=? ORDER BY t DESC LIMIT 10',(user,)).fetchall()
  return render_template('dashboard.html',user=user,csrf=session['csrf'],notes=notes,stamp=stamp,page=request.path[1:],events=[(stamp(e['t']),e['event']) for e in events])
 @app.post('/api/note')
 def note():
@@ -233,12 +213,12 @@ def note():
  with db() as c:
   c.execute('BEGIN IMMEDIATE')
   if action=='create':
-   if c.execute('SELECT count(*) AS count FROM user_notes WHERE name=?',(user,)).fetchone()['count']>=200:return jsonify(error='Note limit reached'),409
+   if c.execute('SELECT count(*) AS count FROM ed_notes WHERE name=?',(user,)).fetchone()['count']>=200:return jsonify(error='Note limit reached'),409
    nid=secrets.token_hex(16);now=time.time()
-   c.execute('INSERT INTO user_notes VALUES (?,?,?,?,?,?)',(nid,user,title.strip(),body,now,now))
+   c.execute('INSERT INTO ed_notes VALUES (?,?,?,?,?,?)',(nid,user,title.strip(),body,now,now))
   else:
-   if action=='update':r=c.execute('UPDATE user_notes SET title=?,body=?,updated=? WHERE id=? AND name=?',(title.strip(),body,time.time(),nid,user))
-   else:r=c.execute('DELETE FROM user_notes WHERE id=? AND name=?',(nid,user))
+   if action=='update':r=c.execute('UPDATE ed_notes SET title=?,body=?,updated=? WHERE id=? AND name=?',(title.strip(),body,time.time(),nid,user))
+   else:r=c.execute('DELETE FROM ed_notes WHERE id=? AND name=?',(nid,user))
    if not r.rowcount:return jsonify(error='Note not found'),404
  return jsonify(ok=True,id=nid)
 if __name__=='__main__':app.run(host='127.0.0.1',port=5000,ssl_context='adhoc',debug=False)
