@@ -7,12 +7,10 @@ from flask import Flask, request, session, jsonify, render_template, redirect, u
 from werkzeug.middleware.proxy_fix import ProxyFix
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey, Ed25519PrivateKey
-from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+from research.ed25519_reference import public_key, verify, decode, multiply, L, IDENTITY
 app=Flask(__name__)
 app.config['SESSION_COOKIE_NAME']='keysign_session'
-DUMMY=Ed25519PrivateKey.generate().public_key().public_bytes(Encoding.Raw,PublicFormat.Raw).hex()
+DUMMY=public_key(secrets.token_bytes(32)).hex()
 ON_RENDER=os.environ.get('RENDER')=='true'
 if ON_RENDER and not os.environ.get('ZKAUTH_SECRET'): raise RuntimeError('ZKAUTH_SECRET required')
 app.secret_key=os.environ.get('ZKAUTH_SECRET') or secrets.token_hex(32)
@@ -135,7 +133,8 @@ def start():
     if c.execute('SELECT name FROM ed_users WHERE name=?',(name,)).fetchone():return jsonify(error='Username already taken. Choose another username.'),409
     public=j['public_key']
     if not isinstance(public,str) or not re.fullmatch('[0-9a-f]{64}',public):raise ValueError()
-    Ed25519PublicKey.from_public_bytes(bytes.fromhex(public))
+    point=decode(bytes.fromhex(public))
+    if point==IDENTITY or multiply(L,point)!=IDENTITY:raise ValueError()
    else:
     u=c.execute('SELECT public_key FROM ed_users WHERE name=?',(name,)).fetchone()
     public=u['public_key'] if u and u['public_key'] else DUMMY
@@ -160,9 +159,9 @@ def finish():
  try:
   sig=j['signature']
   if not isinstance(sig,str) or not re.fullmatch('[0-9a-f]{128}',sig):raise ValueError()
-  Ed25519PublicKey.from_public_bytes(bytes.fromhex(r['public_key'])).verify(bytes.fromhex(sig),r['message'].encode('utf-8'))
+  if not verify(bytes.fromhex(r['public_key']),r['message'].encode('utf-8'),bytes.fromhex(sig)):raise ValueError()
   if r['mode']=='dummy':raise ValueError()
- except (InvalidSignature,ValueError,KeyError,TypeError):return jsonify(error='Authentication failed'),401
+ except (ValueError,KeyError,TypeError):return jsonify(error='Authentication failed'),401
  if r['mode']=='register':
   try:
    with db() as c:c.execute('INSERT INTO ed_users VALUES (?,?)',(r['name'],r['public_key']))
