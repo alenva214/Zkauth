@@ -1,0 +1,36 @@
+import os,tempfile,unittest
+folder=tempfile.TemporaryDirectory();os.environ['ZKAUTH_DB']=folder.name+'/test.db'
+from app import app,G,N,mul,hx,db
+class Tests(unittest.TestCase):
+ def setUp(self):
+  self.client=app.test_client();self.client.get('/',base_url='https://localhost:5000')
+  with db() as c:
+   for t in ('users','proofs','rates','auth_sessions','activity','notes'):c.execute('DELETE FROM '+t)
+ def post(self,path,data):
+  with self.client.session_transaction() as s:csrf=s['csrf']
+  return self.client.post('/api/'+path,json=data,base_url='https://localhost:5000',headers={'Origin':'https://localhost:5000','X-CSRF-Token':csrf})
+ def start(self,mode,d=7,k=3):
+  j={'mode':mode,'name':'alice','R':list(map(hx,mul(k,G)))}
+  if mode=='register':j['Q']=list(map(hx,mul(d,G)))
+  r=self.post('start',j);self.assertEqual(r.status_code,200);return r.json
+ def finish(self,p,d=7,k=3):return self.post('finish',{'id':p['id'],'s':hx((k+int(p['c'],16)*d)%N)})
+ def register(self):self.assertEqual(self.finish(self.start('register')).status_code,200)
+ def test_login_replay(self):
+  self.register();p=self.start('login');self.assertEqual(self.finish(p).status_code,200);self.assertEqual(self.finish(p).status_code,401)
+ def test_wrong_key(self):
+  self.register();p=self.start('login');self.assertEqual(self.finish(p,8).status_code,401);self.assertEqual(self.finish(p).status_code,401)
+ def test_expired(self):
+  self.register();p=self.start('login')
+  with db() as c:c.execute('UPDATE proofs SET expires=0')
+  self.assertEqual(self.finish(p).status_code,401)
+ def test_invalid_point(self):self.assertEqual(self.post('start',{'mode':'register','name':'alice','R':[hx(0),hx(0)]}).status_code,400)
+ def test_registration_proof(self):self.assertEqual(self.finish(self.start('register'),8).status_code,401)
+ def test_dashboard_and_logout(self):
+  self.assertEqual(self.client.get('/dashboard').status_code,302)
+  self.assertEqual(self.client.get('/api/account').status_code,401)
+  self.register();self.assertEqual(self.finish(self.start('login')).status_code,200)
+  self.assertEqual(self.post('note',{'body':'private note'}).status_code,200)
+  self.assertIn(b'private note',self.client.get('/dashboard').data)
+  self.assertEqual(self.post('logout',{}).status_code,200)
+  self.assertEqual(self.client.get('/api/account').status_code,401)
+if __name__=='__main__':unittest.main()
