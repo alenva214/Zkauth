@@ -13,7 +13,7 @@ const $=id=>document.getElementById(id);
 async function api(path,data){let r=await fetch('/api/'+path,{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':$('csrf').content},body:JSON.stringify(data)});let j=await r.json();if(!r.ok)throw Error(j.error||'Request failed');return j;}
 function download(bytes,name){let url=URL.createObjectURL(new Blob([bytes],{type:'application/octet-stream'}));let a=document.createElement('a');a.href=url;a.download=name+'.zkey';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);}
 async function run(mode){let d=0n,k=0n,bytes=null,backup=null;let input=$('key');$(mode).disabled=true;$('status').textContent='Working…';try{
- let name=$('name').value.trim().toLowerCase();if(!/^[a-z0-9_]{3,32}$/.test(name))throw Error('Use 3–32 letters, digits or underscores.');
+ let name=$('name').value;if(!/^[a-zA-Z0-9_]{3,32}$/.test(name))throw Error('Use 3–32 letters, digits or underscores.');
  if(mode==='register'){d=randomScalar();backup=keyBytes(d);}else{let f=input.files[0];if(!f||f.size!==32)throw Error('Select a 32-byte ZKAuth key file.');bytes=new Uint8Array(await f.arrayBuffer());d=integer(bytes);if(d<=0n||d>=N)throw Error('Invalid key.');}
  k=randomScalar();let payload={mode,name,R:enc(mul(k))};if(mode==='register')payload.Q=enc(mul(d));let proof=await api('start',payload);if(!/^[0-9a-f]{64}$/.test(proof.c))throw Error('Invalid challenge');let c=BigInt('0x'+proof.c);if(c<=0n||c>=N)throw Error('Invalid challenge');let s=hx(mod(k+c*d,N));
  // Best effort: BigInt assignments release references, not guaranteed erasure.
@@ -51,14 +51,14 @@ $('generate')?.addEventListener('click',async()=>{
  if(busy)return;busy=true;clearChallenge();$('generate').disabled=true;$('name').disabled=true;
  let k=0n;
  try{
-  const name=$('name').value.trim().toLowerCase();
-  if(!/^[a-z0-9_]{3,32}$/.test(name))throw Error('Use 3–32 letters, digits or underscores.');
+  const name=$('name').value;
+  if(!/^[a-zA-Z0-9_]{3,32}$/.test(name))throw Error('Use 3–32 letters, digits or underscores.');
   $('status').textContent='Generating commitment and requesting challenge…';
   k=randomScalar();const R=enc(mul(k));const sent=performance.now();
   const p=await api('start',{mode:'login',name,R});
   if(!/^[0-9a-f]{64}$/.test(p.c)||!Number.isFinite(p.remaining_ms))throw Error('Invalid challenge');
   const c=BigInt('0x'+p.c);if(c<=0n||c>=N)throw Error('Invalid challenge');
-  pending={k,c,id:p.id,deadline:sent+Math.min(60000,p.remaining_ms)};k=0n;
+  pending={k,c,id:p.id,name,deadline:sent+Math.min(60000,p.remaining_ms)};k=0n;
   $('challenge-panel').hidden=false;$('commitment').textContent=R.join(' / ');$('challenge-value').textContent=p.c;
   $('key').disabled=false;$('login').disabled=false;$('generate').disabled=false;
   $('status').textContent='Challenge issued. Select your key and verify before time expires.';
@@ -69,6 +69,7 @@ $('login')?.addEventListener('click',async()=>{
  if(busy||!pending)return;
  if(performance.now()>=pending.deadline){tick();return;}
  const f=$('key').files[0];if(!f||f.size!==32){$('status').textContent='Select a 32-byte ZKAuth key file.';return;}
+ if(f.name!==pending.name+'.zkey'){$('status').textContent='Key filename must exactly match '+pending.name+'.zkey';return;}
  busy=true;$('login').disabled=true;$('generate').disabled=true;$('key').disabled=true;
  let bytes=null,d=0n;
  try{
