@@ -7,22 +7,22 @@ async function api(path,data){const r=await fetch('/api/'+path,{method:'POST',he
 function username(){const name=$('name').value;if(!/^[a-zA-Z0-9_]{3,32}$/.test(name))throw Error('Use 3–32 letters, digits or underscores.');return name;}
 function download(bytes,name){const url=URL.createObjectURL(new Blob([bytes],{type:'application/octet-stream'}));const a=document.createElement('a');a.href=url;a.download=name+'.edkey';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);}
 function validate(p,name,mode){const m=JSON.parse(p.message);if(!Array.isArray(m)||m.length!==6||m[0]!=='KeySign-Ed25519-v1'||m[1]!==location.origin||m[2]!==mode||m[3]!==name||m[4]!==p.id||!/^[0-9a-f]{64}$/.test(m[5])||!Number.isFinite(p.remaining_ms))throw Error('Invalid challenge');}
-async function sign(key,message){return hex(await crypto.subtle.sign('Ed25519',key,encoder.encode(message)));}
-function errorMessage(e){return e.name==='NotSupportedError'?'Your browser does not support Ed25519. Update your browser.':e.message;}
+async function sign(key,message){return hex(await Ed25519.sign(key,encoder.encode(message)));}
+function errorMessage(e){return e.name==='NotSupportedError'?'Your browser does not support the required cryptographic primitives.':e.message;}
 $('register')?.addEventListener('click',async()=>{
- const b=$('register');b.disabled=true;let bytes;
+ const b=$('register');b.disabled=true;let bytes,seed;
  try{
   const name=username(),token=window.turnstile?.getResponse();if(!token)throw Error('Complete human verification first.');
   statusMessage('Generating your credential…');
   const {grant}=await api('register/check',{name,captcha:token});
-  const pair=await crypto.subtle.generateKey('Ed25519',true,['sign','verify']);
-  bytes=new Uint8Array(await crypto.subtle.exportKey('pkcs8',pair.privateKey));
-  const public_key=hex(await crypto.subtle.exportKey('raw',pair.publicKey));
+  seed=crypto.getRandomValues(new Uint8Array(32));
+  bytes=Ed25519.pack(seed);
+  const public_key=hex(await Ed25519.publicKey(seed));
   const p=await api('start',{mode:'register',name,grant,public_key});validate(p,name,'register');
-  const signature=await sign(pair.privateKey,p.message);
+  const signature=await sign(seed,p.message);
   download(bytes,name);
   await api('finish',{id:p.id,signature});statusMessage('Registered. Keep your downloaded key safe. Use the sign-in link below.');
- }catch(e){statusMessage(errorMessage(e),true);}finally{bytes?.fill(0);b.disabled=false;window.turnstile?.reset();}
+ }catch(e){statusMessage(errorMessage(e),true);}finally{bytes?.fill(0);seed?.fill(0);b.disabled=false;window.turnstile?.reset();}
 });
 $('logout')?.addEventListener('click',async()=>{try{await api('logout',{});location.assign('/login');}catch(e){statusMessage(e.message,true);}});
 let editing=null;
@@ -44,7 +44,7 @@ $('generate')?.addEventListener('click',async()=>{
 $('login')?.addEventListener('click',async()=>{
  if(busy||!pending)return;if(performance.now()>=pending.deadline){tick();return;}
  const f=$('key').files[0];if(!f||f.size!==48){statusMessage('Select a valid KeySign Ed25519 key file.',true);return;}
- busy=true;$('login').disabled=true;$('generate').disabled=true;$('key').disabled=true;let bytes;
- try{bytes=new Uint8Array(await f.arrayBuffer());const key=await crypto.subtle.importKey('pkcs8',bytes,'Ed25519',false,['sign']);bytes.fill(0);const signature=await sign(key,pending.message);if(performance.now()>=pending.deadline)throw Error('Challenge expired. Generate a new challenge.');statusMessage('Verifying signature…');await api('finish',{id:pending.id,signature});location.assign('/dashboard');}
- catch(e){clearChallenge(errorMessage(e));}finally{bytes?.fill(0);busy=false;}
+ busy=true;$('login').disabled=true;$('generate').disabled=true;$('key').disabled=true;let bytes,seed;
+ try{bytes=new Uint8Array(await f.arrayBuffer());seed=Ed25519.unpack(bytes);bytes.fill(0);const signature=await sign(seed,pending.message);if(performance.now()>=pending.deadline)throw Error('Challenge expired. Generate a new challenge.');statusMessage('Verifying signature…');await api('finish',{id:pending.id,signature});location.assign('/dashboard');}
+ catch(e){clearChallenge(errorMessage(e));}finally{bytes?.fill(0);seed?.fill(0);busy=false;}
 });
