@@ -127,11 +127,18 @@ def register_check():
 def start():
  try:
   j=request.get_json();name=j['name'];mode=j['mode']
-  if not isinstance(name,str) or not re.fullmatch('[a-zA-Z0-9_]{3,32}',name) or mode not in ('register','login'):raise ValueError()
+  if not isinstance(name,str) or not re.fullmatch('[a-zA-Z0-9_]{3,32}',name) or mode not in ('register','login','add'):raise ValueError()
   with db() as c:
    c.execute('BEGIN IMMEDIATE')
    c.execute('DELETE FROM ed_proofs WHERE expires<=?',(time.time(),))
-   if mode=='register':
+   if mode=='add':
+    if fresh_user()!=name:return jsonify(error='Fresh authentication required'),403
+    u=c.execute('SELECT public_key FROM ed_users WHERE name=?',(name,)).fetchone()
+    if not u or u['public_key']:return jsonify(error='A key file credential already exists'),409
+    public=j['public_key']
+    if not isinstance(public,str) or not re.fullmatch('[0-9a-f]{64}',public):raise ValueError()
+    Ed25519PublicKey.from_public_bytes(bytes.fromhex(public))
+   elif mode=='register':
     grant=j.get('grant')
     row=c.execute('SELECT token FROM ed_grants WHERE sid=? AND name=? AND expires>?',(session['sid'],name,time.time())).fetchone()
     if not row or not isinstance(grant,str) or not secrets.compare_digest(row['token'],grant):return jsonify(error='Human verification required'),403
@@ -167,7 +174,13 @@ def finish():
   Ed25519PublicKey.from_public_bytes(bytes.fromhex(r['public_key'])).verify(bytes.fromhex(sig),r['message'].encode('utf-8'))
   if r['mode']=='dummy':raise ValueError()
  except (InvalidSignature,ValueError,KeyError,TypeError):return jsonify(error='Authentication failed'),401
- if r['mode']=='register':
+ if r['mode']=='add':
+  if fresh_user()!=r['name']:return jsonify(error='Fresh authentication required'),403
+  with db() as c:
+   c.execute('BEGIN IMMEDIATE')
+   updated=c.execute("UPDATE ed_users SET public_key=? WHERE name=? AND public_key=''",(r['public_key'],r['name']))
+   if not updated.rowcount:return jsonify(error='A key file credential already exists'),409
+ elif r['mode']=='register':
   try:
    with db() as c:c.execute('INSERT INTO ed_users VALUES (?,?)',(r['name'],r['public_key']))
   except (sqlite3.IntegrityError,psycopg.errors.UniqueViolation):return jsonify(error='Username already taken. Choose another username.'),409
@@ -276,6 +289,9 @@ def passkey_finish():
     c.execute('BEGIN IMMEDIATE')
     row=c.execute('SELECT * FROM passkeys WHERE id=? AND name=?',(credential.get('id'),p['name'])).fetchone()
     if not row:raise ValueError()
+    import hashlib
+    handle=credential.get('response',{}).get('userHandle')
+    if not handle or base64url_to_bytes(handle)!=hashlib.sha256(('KeySign:'+p['name']).encode()).digest():raise ValueError()
     result=verify_authentication_response(credential=credential,expected_challenge=bytes.fromhex(p['challenge']),expected_rp_id=RP_ID,expected_origin=ORIGIN,credential_public_key=bytes.fromhex(row['public_key']),credential_current_sign_count=row['sign_count'],require_user_verification=True)
     c.execute('UPDATE passkeys SET sign_count=? WHERE id=?',(result.new_sign_count,row['id']))
     new=secrets.token_hex(32)
