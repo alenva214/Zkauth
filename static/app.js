@@ -48,30 +48,3 @@ $('login')?.addEventListener('click',async()=>{
  try{bytes=new Uint8Array(await f.arrayBuffer());const key=await crypto.subtle.importKey('pkcs8',bytes,'Ed25519',false,['sign']);bytes.fill(0);const signature=await sign(key,pending.message);if(performance.now()>=pending.deadline)throw Error('Challenge expired. Generate a new challenge.');statusMessage('Verifying signature…');await api('finish',{id:pending.id,signature});location.assign('/dashboard');}
  catch(e){clearChallenge(errorMessage(e));}finally{bytes?.fill(0);busy=false;}
 });
-
-function fromB64(s){return Uint8Array.from(atob(s.replace(/-/g,'+').replace(/_/g,'/').padEnd(Math.ceil(s.length/4)*4,'=')),c=>c.charCodeAt(0));}
-function toB64(b){return btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');}
-async function passkey(mode){
- if(!window.PublicKeyCredential)throw Error('Passkeys are unavailable in this browser.');
- let name=mode==='add'?undefined:username(),grant;
- if(mode==='register'){const token=window.turnstile?.getResponse();if(!token)throw Error('Complete human verification first.');({grant}=await api('register/check',{name,captcha:token}));}
- const {options:o}=await api('passkey/start',{mode,name,grant});
- o.challenge=fromB64(o.challenge);
- if(o.user)o.user.id=fromB64(o.user.id);
- for(const k of ['allowCredentials','excludeCredentials'])if(o[k])o[k]=o[k].map(c=>({...c,id:fromB64(c.id)}));
- statusMessage('Complete verification in your credential manager within 60 seconds.');
- const c=await navigator.credentials[mode==='login'?'get':'create']({publicKey:o});
- const response={clientDataJSON:toB64(c.response.clientDataJSON)};
- for(const k of ['attestationObject','authenticatorData','signature','userHandle'])if(c.response[k])response[k]=toB64(c.response[k]);
- await api('passkey/finish',{credential:{id:c.id,rawId:toB64(c.rawId),type:c.type,response,clientExtensionResults:c.getClientExtensionResults()}});
- if(mode==='login')location.assign('/dashboard');else if(mode==='add')statusMessage('Passkey added successfully.');else statusMessage('Passkey registered. You can now sign in.');
-}
-for(const [id,mode] of [['passkey-register','register'],['passkey-login','login'],['passkey-add','add']])$(id)?.addEventListener('click',async()=>{
- if(busy)return;busy=true;const buttons=['passkey-register','passkey-login','passkey-add','register','generate','login'].map($).filter(Boolean);const states=buttons.map(b=>b.disabled);buttons.forEach(b=>b.disabled=true);
- try{await passkey(mode);}catch(e){statusMessage(e.name==='NotSupportedError'?'This credential manager does not support Ed25519 passkeys. Use the key-file option.':e.name==='NotAllowedError'?'Passkey request cancelled, timed out or unavailable.':e.message,true);}finally{busy=false;buttons.forEach((b,i)=>b.disabled=states[i]);if(mode==='register')window.turnstile?.reset();}
-});
-
-$('file-add')?.addEventListener('click',async()=>{
- if(busy)return;busy=true;const b=$('file-add');b.disabled=true;let bytes;
- try{const name=b.dataset.name;const pair=await crypto.subtle.generateKey('Ed25519',true,['sign','verify']);bytes=new Uint8Array(await crypto.subtle.exportKey('pkcs8',pair.privateKey));const public_key=hex(await crypto.subtle.exportKey('raw',pair.publicKey));const p=await api('start',{mode:'add',name,public_key});validate(p,name,'add');const signature=await sign(pair.privateKey,p.message);download(bytes,name);await api('finish',{id:p.id,signature});statusMessage('Backup key registered. Keep your file safe.');}catch(e){statusMessage(errorMessage(e),true);}finally{bytes?.fill(0);busy=false;b.disabled=false;}
-});
