@@ -1,4 +1,8 @@
 import os, sqlite3, secrets, time, re, json
+from webauthn import generate_registration_options, generate_authentication_options, verify_registration_response, verify_authentication_response, options_to_json
+from webauthn.helpers.structs import PublicKeyCredentialParameters, COSEAlgorithmIdentifier, AuthenticatorSelectionCriteria, ResidentKeyRequirement, UserVerificationRequirement, PublicKeyCredentialDescriptor
+from webauthn.helpers import base64url_to_bytes, bytes_to_base64url
+import cbor2
 from urllib.request import urlopen, Request
 from urllib.parse import urlencode, urlparse
 import psycopg
@@ -17,7 +21,7 @@ ON_RENDER=os.environ.get('RENDER')=='true'
 if ON_RENDER and not os.environ.get('ZKAUTH_SECRET'): raise RuntimeError('ZKAUTH_SECRET required')
 app.secret_key=os.environ.get('ZKAUTH_SECRET') or secrets.token_hex(32)
 if ON_RENDER: app.wsgi_app=ProxyFix(app.wsgi_app,x_for=1,x_proto=1)
-app.config.update(MAX_CONTENT_LENGTH=8192,SESSION_COOKIE_HTTPONLY=True,SESSION_COOKIE_SECURE=True,SESSION_COOKIE_SAMESITE='Strict',PERMANENT_SESSION_LIFETIME=1800)
+app.config.update(MAX_CONTENT_LENGTH=32768,SESSION_COOKIE_HTTPONLY=True,SESSION_COOKIE_SECURE=True,SESSION_COOKIE_SAMESITE='Strict',PERMANENT_SESSION_LIFETIME=1800)
 ORIGIN=os.environ.get('ZKAUTH_ORIGIN') or os.environ.get('RENDER_EXTERNAL_URL') or 'https://localhost:5000'
 TURNSTILE_SITE_KEY=os.environ.get('TURNSTILE_SITE_KEY')
 TURNSTILE_SECRET_KEY=os.environ.get('TURNSTILE_SECRET_KEY')
@@ -138,8 +142,8 @@ def start():
     Ed25519PublicKey.from_public_bytes(bytes.fromhex(public))
    else:
     u=c.execute('SELECT public_key FROM ed_users WHERE name=?',(name,)).fetchone()
-    public=u['public_key'] if u else DUMMY
-    if not u:mode='dummy'
+    public=u['public_key'] if u and u['public_key'] else DUMMY
+    if not u or not u['public_key']:mode='dummy'
    c.execute('DELETE FROM ed_proofs WHERE sid=?',(session['sid'],))
    pid=secrets.token_hex(32)
    message=json.dumps(['KeySign-Ed25519-v1',ORIGIN,j['mode'],name,pid,secrets.token_hex(32)],separators=(',',':'))
@@ -173,7 +177,7 @@ def finish():
    c.execute('DELETE FROM ed_sessions WHERE sid=? OR expires<=?',(old,time.time()))
    c.execute('INSERT INTO ed_sessions VALUES (?,?,?)',(new,r['name'],time.time()+1800))
    c.execute('INSERT INTO ed_activity VALUES (?,?,?)',(r['name'],time.time(),'Successful login'))
-  session.clear();session['sid']=new;session['csrf']=secrets.token_hex(32);session.permanent=True
+  session.clear();session['sid']=new;session['csrf']=secrets.token_hex(32);session.permanent=True;session['fresh']=time.time()
  return jsonify(ok=True)
 @app.post('/api/logout')
 def logout():
@@ -221,4 +225,75 @@ def note():
    else:r=c.execute('DELETE FROM ed_notes WHERE id=? AND name=?',(nid,user))
    if not r.rowcount:return jsonify(error='Note not found'),404
  return jsonify(ok=True,id=nid)
+
+RP_ID=urlparse(ORIGIN).hostname
+with db() as c:
+ c.execute('CREATE TABLE IF NOT EXISTS passkeys(id TEXT PRIMARY KEY,name TEXT NOT NULL,public_key TEXT NOT NULL,sign_count INTEGER NOT NULL)')
+ c.execute('CREATE TABLE IF NOT EXISTS passkey_pending(sid TEXT PRIMARY KEY,mode TEXT NOT NULL,name TEXT NOT NULL,challenge TEXT NOT NULL,expires DOUBLE PRECISION NOT NULL)')
+def fresh_user():
+ u=current_user()
+ return u if u and time.time()-session.get('fresh',0)<120 else None
+@app.post('/api/passkey/start')
+def passkey_start():
+ j=request.get_json()
+ if not isinstance(j,dict):return jsonify(error='Invalid request'),400
+ mode=j.get('mode');name=j.get('name')
+ if mode=='add':
+  name=fresh_user()
+  if not name:return jsonify(error='Sign out and sign in again before adding a credential.'),403
+ elif mode not in ('register','login') or not isinstance(name,str) or not re.fullmatch('[a-zA-Z0-9_]{3,32}',name):return jsonify(error='Invalid username'),400
+ challenge=secrets.token_bytes(32)
+ with db() as c:
+  c.execute('BEGIN IMMEDIATE')
+  if mode=='register':
+   grant=j.get('grant')
+   row=c.execute('SELECT token FROM ed_grants WHERE sid=? AND name=? AND expires>?',(session['sid'],name,time.time())).fetchone()
+   if not row or not isinstance(grant,str) or not re.fullmatch('[0-9a-f]{64}',grant) or not secrets.compare_digest(row['token'],grant):return jsonify(error='Human verification required'),403
+   c.execute('DELETE FROM ed_grants WHERE sid=?',(session['sid'],))
+   if c.execute('SELECT name FROM ed_users WHERE name=?',(name,)).fetchone():return jsonify(error='Username already taken'),409
+  c.execute('DELETE FROM passkey_pending WHERE expires<=? OR sid=?',(time.time(),session['sid']))
+  c.execute('INSERT INTO passkey_pending VALUES (?,?,?,?,?)',(session['sid'],mode,name,challenge.hex(),time.time()+60))
+ if mode=='login':
+  # Discoverable credentials avoid exposing account-specific credential IDs.
+  opts=generate_authentication_options(rp_id=RP_ID,challenge=challenge,timeout=60000,user_verification=UserVerificationRequirement.REQUIRED)
+ else:
+  import hashlib
+  opts=generate_registration_options(rp_id=RP_ID,rp_name='KeySign',user_name=name,user_id=hashlib.sha256(('KeySign:'+name).encode()).digest(),challenge=challenge,timeout=60000,supported_pub_key_algs=[COSEAlgorithmIdentifier.EDDSA],authenticator_selection=AuthenticatorSelectionCriteria(resident_key=ResidentKeyRequirement.REQUIRED,user_verification=UserVerificationRequirement.REQUIRED))
+ return jsonify(options=json.loads(options_to_json(opts)))
+@app.post('/api/passkey/finish')
+def passkey_finish():
+ j=request.get_json()
+ if not isinstance(j,dict) or not isinstance(j.get('credential'),dict):return jsonify(error='Invalid credential'),400
+ credential=j['credential']
+ with db() as c:
+  c.execute('BEGIN IMMEDIATE')
+  p=c.execute('SELECT * FROM passkey_pending WHERE sid=?',(session['sid'],)).fetchone()
+  c.execute('DELETE FROM passkey_pending WHERE sid=?',(session['sid'],))
+ if not p or p['expires']<=time.time():return jsonify(error='Challenge expired or consumed'),401
+ try:
+  if p['mode']=='login':
+   with db() as c:
+    c.execute('BEGIN IMMEDIATE')
+    row=c.execute('SELECT * FROM passkeys WHERE id=? AND name=?',(credential.get('id'),p['name'])).fetchone()
+    if not row:raise ValueError()
+    result=verify_authentication_response(credential=credential,expected_challenge=bytes.fromhex(p['challenge']),expected_rp_id=RP_ID,expected_origin=ORIGIN,credential_public_key=bytes.fromhex(row['public_key']),credential_current_sign_count=row['sign_count'],require_user_verification=True)
+    c.execute('UPDATE passkeys SET sign_count=? WHERE id=?',(result.new_sign_count,row['id']))
+    new=secrets.token_hex(32)
+    c.execute('DELETE FROM ed_sessions WHERE sid=? OR expires<=?',(session['sid'],time.time()))
+    c.execute('INSERT INTO ed_sessions VALUES (?,?,?)',(new,p['name'],time.time()+1800))
+    c.execute('INSERT INTO ed_activity VALUES (?,?,?)',(p['name'],time.time(),'Successful passkey login'))
+   session.clear();session['sid']=new;session['csrf']=secrets.token_hex(32);session.permanent=True;session['fresh']=time.time()
+  else:
+   if p['mode']=='add' and fresh_user()!=p['name']:raise ValueError()
+   result=verify_registration_response(credential=credential,expected_challenge=bytes.fromhex(p['challenge']),expected_rp_id=RP_ID,expected_origin=ORIGIN,require_user_verification=True,supported_pub_key_algs=[COSEAlgorithmIdentifier.EDDSA])
+   cose=cbor2.loads(result.credential_public_key)
+   if cose.get(1)!=1 or cose.get(3)!=-8 or cose.get(-1)!=6 or len(cose.get(-2,b''))!=32:raise ValueError()
+   with db() as c:
+    c.execute('BEGIN IMMEDIATE')
+    if p['mode']=='register':c.execute('INSERT INTO ed_users VALUES (?,?)',(p['name'],''))
+    c.execute('INSERT INTO passkeys VALUES (?,?,?,?)',(bytes_to_base64url(result.credential_id),p['name'],result.credential_public_key.hex(),result.sign_count))
+ except Exception:
+  return jsonify(error='Passkey verification failed. Try again or use your key file.'),401
+ return jsonify(ok=True)
+
 if __name__=='__main__':app.run(host='127.0.0.1',port=5000,ssl_context='adhoc',debug=False)
