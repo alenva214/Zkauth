@@ -1,8 +1,4 @@
 import os, sqlite3, secrets, time, re, json
-from webauthn import generate_registration_options, generate_authentication_options, verify_registration_response, verify_authentication_response, options_to_json
-from webauthn.helpers.structs import PublicKeyCredentialParameters, COSEAlgorithmIdentifier, AuthenticatorSelectionCriteria, ResidentKeyRequirement, UserVerificationRequirement, PublicKeyCredentialDescriptor
-from webauthn.helpers import base64url_to_bytes, bytes_to_base64url
-import cbor2
 from urllib.request import urlopen, Request
 from urllib.parse import urlencode, urlparse
 import psycopg
@@ -127,18 +123,11 @@ def register_check():
 def start():
  try:
   j=request.get_json();name=j['name'];mode=j['mode']
-  if not isinstance(name,str) or not re.fullmatch('[a-zA-Z0-9_]{3,32}',name) or mode not in ('register','login','add'):raise ValueError()
+  if not isinstance(name,str) or not re.fullmatch('[a-zA-Z0-9_]{3,32}',name) or mode not in ('register','login'):raise ValueError()
   with db() as c:
    c.execute('BEGIN IMMEDIATE')
    c.execute('DELETE FROM ed_proofs WHERE expires<=?',(time.time(),))
-   if mode=='add':
-    if fresh_user()!=name:return jsonify(error='Fresh authentication required'),403
-    u=c.execute('SELECT public_key FROM ed_users WHERE name=?',(name,)).fetchone()
-    if not u or u['public_key']:return jsonify(error='A key file credential already exists'),409
-    public=j['public_key']
-    if not isinstance(public,str) or not re.fullmatch('[0-9a-f]{64}',public):raise ValueError()
-    Ed25519PublicKey.from_public_bytes(bytes.fromhex(public))
-   elif mode=='register':
+   if mode=='register':
     grant=j.get('grant')
     row=c.execute('SELECT token FROM ed_grants WHERE sid=? AND name=? AND expires>?',(session['sid'],name,time.time())).fetchone()
     if not row or not isinstance(grant,str) or not secrets.compare_digest(row['token'],grant):return jsonify(error='Human verification required'),403
@@ -174,13 +163,7 @@ def finish():
   Ed25519PublicKey.from_public_bytes(bytes.fromhex(r['public_key'])).verify(bytes.fromhex(sig),r['message'].encode('utf-8'))
   if r['mode']=='dummy':raise ValueError()
  except (InvalidSignature,ValueError,KeyError,TypeError):return jsonify(error='Authentication failed'),401
- if r['mode']=='add':
-  if fresh_user()!=r['name']:return jsonify(error='Fresh authentication required'),403
-  with db() as c:
-   c.execute('BEGIN IMMEDIATE')
-   updated=c.execute("UPDATE ed_users SET public_key=? WHERE name=? AND public_key=''",(r['public_key'],r['name']))
-   if not updated.rowcount:return jsonify(error='A key file credential already exists'),409
- elif r['mode']=='register':
+ if r['mode']=='register':
   try:
    with db() as c:c.execute('INSERT INTO ed_users VALUES (?,?)',(r['name'],r['public_key']))
   except (sqlite3.IntegrityError,psycopg.errors.UniqueViolation):return jsonify(error='Username already taken. Choose another username.'),409
@@ -239,81 +222,4 @@ def note():
    if not r.rowcount:return jsonify(error='Note not found'),404
  return jsonify(ok=True,id=nid)
 
-RP_ID=urlparse(ORIGIN).hostname
-with db() as c:
- c.execute('CREATE TABLE IF NOT EXISTS passkeys(id TEXT PRIMARY KEY,name TEXT NOT NULL,public_key TEXT NOT NULL,sign_count INTEGER NOT NULL)')
- c.execute('CREATE TABLE IF NOT EXISTS passkey_pending(sid TEXT PRIMARY KEY,mode TEXT NOT NULL,name TEXT NOT NULL,challenge TEXT NOT NULL,expires DOUBLE PRECISION NOT NULL)')
-def fresh_user():
- u=current_user()
- return u if u and time.time()-session.get('fresh',0)<120 else None
-@app.post('/api/passkey/start')
-def passkey_start():
- j=request.get_json()
- if not isinstance(j,dict):return jsonify(error='Invalid request'),400
- mode=j.get('mode');name=j.get('name')
- if mode=='add':
-  name=fresh_user()
-  if not name:return jsonify(error='Sign out and sign in again before adding a credential.'),403
- elif mode not in ('register','login') or not isinstance(name,str) or not re.fullmatch('[a-zA-Z0-9_]{3,32}',name):return jsonify(error='Invalid username'),400
- challenge=secrets.token_bytes(32)
- with db() as c:
-  c.execute('BEGIN IMMEDIATE')
-  if mode=='register':
-   grant=j.get('grant')
-   row=c.execute('SELECT token FROM ed_grants WHERE sid=? AND name=? AND expires>?',(session['sid'],name,time.time())).fetchone()
-   if not row or not isinstance(grant,str) or not re.fullmatch('[0-9a-f]{64}',grant) or not secrets.compare_digest(row['token'],grant):return jsonify(error='Human verification required'),403
-   c.execute('DELETE FROM ed_grants WHERE sid=?',(session['sid'],))
-   if c.execute('SELECT name FROM ed_users WHERE name=?',(name,)).fetchone():return jsonify(error='Username already taken'),409
-  c.execute('DELETE FROM passkey_pending WHERE expires<=? OR sid=?',(time.time(),session['sid']))
-  c.execute('INSERT INTO passkey_pending VALUES (?,?,?,?,?)',(session['sid'],mode,name,challenge.hex(),time.time()+60))
- if mode=='login':
-  # Discoverable credentials avoid exposing account-specific credential IDs.
-  opts=generate_authentication_options(rp_id=RP_ID,challenge=challenge,timeout=60000,user_verification=UserVerificationRequirement.REQUIRED)
- else:
-  import hashlib
-  opts=generate_registration_options(rp_id=RP_ID,rp_name='KeySign',user_name=name,user_id=hashlib.sha256(('KeySign:'+name).encode()).digest(),challenge=challenge,timeout=60000,supported_pub_key_algs=[COSEAlgorithmIdentifier.EDDSA],authenticator_selection=AuthenticatorSelectionCriteria(resident_key=ResidentKeyRequirement.REQUIRED,user_verification=UserVerificationRequirement.REQUIRED))
- return jsonify(options=json.loads(options_to_json(opts)))
-@app.post('/api/passkey/finish')
-def passkey_finish():
- j=request.get_json()
- if not isinstance(j,dict) or not isinstance(j.get('credential'),dict):return jsonify(error='Invalid credential'),400
- credential=j['credential']
- with db() as c:
-  c.execute('BEGIN IMMEDIATE')
-  p=c.execute('SELECT * FROM passkey_pending WHERE sid=?',(session['sid'],)).fetchone()
-  c.execute('DELETE FROM passkey_pending WHERE sid=?',(session['sid'],))
- if not p or p['expires']<=time.time():return jsonify(error='Challenge expired or consumed'),401
- try:
-  if p['mode']=='login':
-   with db() as c:
-    c.execute('BEGIN IMMEDIATE')
-    row=c.execute('SELECT * FROM passkeys WHERE id=? AND name=?',(credential.get('id'),p['name'])).fetchone()
-    if not row:raise ValueError()
-    import hashlib
-    handle=credential.get('response',{}).get('userHandle')
-    if not handle or base64url_to_bytes(handle)!=hashlib.sha256(('KeySign:'+p['name']).encode()).digest():raise ValueError()
-    result=verify_authentication_response(credential=credential,expected_challenge=bytes.fromhex(p['challenge']),expected_rp_id=RP_ID,expected_origin=ORIGIN,credential_public_key=bytes.fromhex(row['public_key']),credential_current_sign_count=row['sign_count'],require_user_verification=True)
-    c.execute('UPDATE passkeys SET sign_count=? WHERE id=?',(result.new_sign_count,row['id']))
-    new=secrets.token_hex(32)
-    c.execute('DELETE FROM ed_sessions WHERE sid=? OR expires<=?',(session['sid'],time.time()))
-    c.execute('INSERT INTO ed_sessions VALUES (?,?,?)',(new,p['name'],time.time()+1800))
-    c.execute('INSERT INTO ed_activity VALUES (?,?,?)',(p['name'],time.time(),'Successful passkey login'))
-   session.clear();session['sid']=new;session['csrf']=secrets.token_hex(32);session.permanent=True;session['fresh']=time.time()
-  else:
-   if p['mode']=='add' and fresh_user()!=p['name']:raise ValueError()
-   result=verify_registration_response(credential=credential,expected_challenge=bytes.fromhex(p['challenge']),expected_rp_id=RP_ID,expected_origin=ORIGIN,require_user_verification=True,supported_pub_key_algs=[COSEAlgorithmIdentifier.EDDSA])
-   cose=cbor2.loads(result.credential_public_key)
-   if cose.get(1)!=1 or cose.get(3)!=-8 or cose.get(-1)!=6 or len(cose.get(-2,b''))!=32:raise ValueError()
-   with db() as c:
-    c.execute('BEGIN IMMEDIATE')
-    if p['mode']=='register':c.execute('INSERT INTO ed_users VALUES (?,?)',(p['name'],''))
-    c.execute('INSERT INTO passkeys VALUES (?,?,?,?)',(bytes_to_base64url(result.credential_id),p['name'],result.credential_public_key.hex(),result.sign_count))
- except Exception:
-  return jsonify(error='Passkey verification failed. Try again or use your key file.'),401
- return jsonify(ok=True)
-
-@app.get('/compatibility')
-def compatibility():
- if 'sid' not in session:session['sid']=secrets.token_hex(32);session['csrf']=secrets.token_hex(32)
- return render_template('compat.html',csrf=session['csrf'],user=current_user() or '')
 if __name__=='__main__':app.run(host='127.0.0.1',port=5000,ssl_context='adhoc',debug=False)
