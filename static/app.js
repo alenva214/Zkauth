@@ -21,7 +21,7 @@ async function run(mode){let d=0n,k=0n,bytes=null,backup=null;let input=$('key')
  if(mode==='register'){download(backup,name);wipe(backup);backup=null;}
  await api('finish',{id:proof.id,s});if(mode==='login'){location.assign('/dashboard');return;}$('status').textContent='Registered. Keep your downloaded key safe. Use the sign-in link below.';
  }catch(e){$('status').textContent=e.message;}finally{d=0n;k=0n;wipe(bytes);wipe(backup);if(input)input.value='';$(mode).disabled=false;}}
-$('register')?.addEventListener('click',()=>run('register'));$('login')?.addEventListener('click',()=>run('login'));$('logout')?.addEventListener('click',async()=>{try{await api('logout',{});location.assign('/login');}catch(e){$('status').textContent=e.message;}});
+$('register')?.addEventListener('click',()=>run('register'));$('logout')?.addEventListener('click',async()=>{try{await api('logout',{});location.assign('/login');}catch(e){$('status').textContent=e.message;}});
 
 
 let editing=null;
@@ -30,3 +30,54 @@ $('cancel-edit')?.addEventListener('click',resetEditor);
 $('save-note')?.addEventListener('click',async()=>{let b=$('save-note');b.disabled=true;try{await api('note',{action:editing?'update':'create',id:editing,title:$('note-title').value,body:$('note').value});location.reload();}catch(e){$('status').textContent=e.message;}finally{b.disabled=false;}});
 document.querySelectorAll('.edit-note').forEach(b=>b.addEventListener('click',()=>{let card=b.closest('.note-card');editing=card.dataset.id;$('note-title').value=card.querySelector('.note-title').textContent;$('note').value=card.querySelector('.note-body').textContent;$('editor-title').textContent='Edit note';$('cancel-edit').hidden=false;$('note-title').focus();}));
 document.querySelectorAll('.delete-note').forEach(b=>b.addEventListener('click',async()=>{if(!confirm('Delete this note permanently?'))return;b.disabled=true;try{await api('note',{action:'delete',id:b.closest('.note-card').dataset.id});location.reload();}catch(e){$('status').textContent=e.message;b.disabled=false;}}));
+
+let pending=null, ticker=null, busy=false;
+function clearChallenge(message){
+ if(pending)pending.k=0n;
+ pending=null;clearInterval(ticker);ticker=null;
+ $('key').value='';$('key').disabled=true;$('login').disabled=true;
+ $('name').disabled=false;$('generate').disabled=false;
+ $('generate').textContent='Generate new challenge';
+ if(message)$('status').textContent=message;
+}
+function tick(){
+ if(!pending)return;
+ const left=Math.max(0,pending.deadline-performance.now());
+ $('countdown').textContent=Math.ceil(left/1000)+' seconds';
+ $('time-progress').value=left/1000;
+ if(left<=0&&!busy)clearChallenge('Challenge expired. Generate a new challenge to continue.');
+}
+$('generate')?.addEventListener('click',async()=>{
+ if(busy)return;busy=true;clearChallenge();$('generate').disabled=true;$('name').disabled=true;
+ let k=0n;
+ try{
+  const name=$('name').value.trim().toLowerCase();
+  if(!/^[a-z0-9_]{3,32}$/.test(name))throw Error('Use 3–32 letters, digits or underscores.');
+  $('status').textContent='Generating commitment and requesting challenge…';
+  k=randomScalar();const R=enc(mul(k));const sent=performance.now();
+  const p=await api('start',{mode:'login',name,R});
+  if(!/^[0-9a-f]{64}$/.test(p.c)||!Number.isFinite(p.remaining_ms))throw Error('Invalid challenge');
+  const c=BigInt('0x'+p.c);if(c<=0n||c>=N)throw Error('Invalid challenge');
+  pending={k,c,id:p.id,deadline:sent+Math.min(60000,p.remaining_ms)};k=0n;
+  $('challenge-panel').hidden=false;$('commitment').textContent=R.join(' / ');$('challenge-value').textContent=p.c;
+  $('key').disabled=false;$('login').disabled=false;$('generate').disabled=false;
+  $('status').textContent='Challenge issued. Select your key and verify before time expires.';
+  ticker=setInterval(tick,200);
+ }catch(e){clearChallenge(e.message);}finally{k=0n;busy=false;tick();}
+});
+$('login')?.addEventListener('click',async()=>{
+ if(busy||!pending)return;
+ if(performance.now()>=pending.deadline){tick();return;}
+ const f=$('key').files[0];if(!f||f.size!==32){$('status').textContent='Select a 32-byte ZKAuth key file.';return;}
+ busy=true;$('login').disabled=true;$('generate').disabled=true;$('key').disabled=true;
+ let bytes=null,d=0n;
+ try{
+  bytes=new Uint8Array(await f.arrayBuffer());d=integer(bytes);
+  if(d<=0n||d>=N)throw Error('Invalid key.');
+  if(performance.now()>=pending.deadline)throw Error('Challenge expired. Generate a new challenge.');
+  const s=hx(mod(pending.k+pending.c*d,N)),id=pending.id;
+  pending.k=0n;d=0n;wipe(bytes);
+  $('status').textContent='Verifying proof…';
+  await api('finish',{id,s});location.assign('/dashboard');
+ }catch(e){clearChallenge(e.message);}finally{d=0n;wipe(bytes);busy=false;}
+});
