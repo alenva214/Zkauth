@@ -118,7 +118,6 @@ def start():
  try:
   j=request.get_json(); name=j['name'];mode=j['mode']; R=point(j['R'])
   if not isinstance(name,str) or not re.fullmatch('[a-zA-Z0-9_]{3,32}',name) or mode not in ('register','login'):raise ValueError()
-  name=name.lower()
   with db() as c:
    c.execute('BEGIN IMMEDIATE');c.execute('DELETE FROM proofs WHERE expires<?',(time.time(),));u=c.execute('SELECT * FROM users WHERE name=?',(name,)).fetchone()
    if mode=='register':
