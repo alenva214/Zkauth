@@ -1,4 +1,5 @@
 import os,tempfile,unittest
+from unittest.mock import patch
 os.environ.pop('DATABASE_URL',None)
 os.environ.pop('RENDER',None)
 os.environ['ZKAUTH_ORIGIN']='https://localhost:5000'
@@ -8,13 +9,17 @@ class Tests(unittest.TestCase):
  def setUp(self):
   self.client=app.test_client();self.client.get('/',base_url='https://localhost:5000')
   with db() as c:
-   for t in ('users','proofs','rates','auth_sessions','activity','notes','user_notes'):c.execute('DELETE FROM '+t)
+   for t in ('users','proofs','rates','auth_sessions','activity','notes','user_notes','registration_grants'):c.execute('DELETE FROM '+t)
  def post(self,path,data):
   with self.client.session_transaction() as s:csrf=s['csrf']
   return self.client.post('/api/'+path,json=data,base_url='https://localhost:5000',headers={'Origin':'https://localhost:5000','X-CSRF-Token':csrf})
  def start(self,mode,d=7,k=3,name='alice'):
   j={'mode':mode,'name':name,'R':list(map(hx,mul(k,G)))}
-  if mode=='register':j['Q']=list(map(hx,mul(d,G)))
+  if mode=='register':
+   with patch('app.verify_captcha',return_value=True):
+    check=self.post('register/check',{'name':name,'captcha':'mock'})
+   self.assertEqual(check.status_code,200)
+   j['grant']=check.json['grant'];j['Q']=list(map(hx,mul(d,G)))
   r=self.post('start',j);self.assertEqual(r.status_code,200);return r.json
  def finish(self,p,d=7,k=3):return self.post('finish',{'id':p['id'],'s':hx((k+int(p['c'],16)*d)%N)})
  def register(self):self.assertEqual(self.finish(self.start('register')).status_code,200)
@@ -64,4 +69,15 @@ class Tests(unittest.TestCase):
   self.assertEqual(self.finish(self.start('login',name='alice')).status_code,401)
   self.assertEqual(self.finish(self.start('register',d=8,name='alice'),8).status_code,200)
   self.assertEqual(self.finish(self.start('login',name='Alice')).status_code,200)
+ def test_captcha_required(self):
+  self.assertEqual(self.post('register/check',{'name':'alice'}).status_code,403)
+  self.assertEqual(self.post('start',{'mode':'register','name':'alice','R':list(map(hx,G)),'Q':list(map(hx,G))}).status_code,403)
+ def test_grant_bound_and_single_use(self):
+  with patch('app.verify_captcha',return_value=True):
+   grant=self.post('register/check',{'name':'alice','captcha':'mock'}).json['grant']
+  j={'mode':'register','name':'bob','R':list(map(hx,G)),'Q':list(map(hx,G)),'grant':grant}
+  self.assertEqual(self.post('start',j).status_code,403)
+  j['name']='alice'
+  self.assertEqual(self.post('start',j).status_code,200)
+  self.assertEqual(self.post('start',j).status_code,403)
 if __name__=='__main__':unittest.main()
