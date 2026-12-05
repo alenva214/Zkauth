@@ -12,8 +12,8 @@ class Tests(unittest.TestCase):
  def post(self,path,data):
   with self.client.session_transaction() as s:csrf=s['csrf']
   return self.client.post('/api/'+path,json=data,base_url='https://localhost:5000',headers={'Origin':'https://localhost:5000','X-CSRF-Token':csrf})
- def start(self,mode,d=7,k=3):
-  j={'mode':mode,'name':'alice','R':list(map(hx,mul(k,G)))}
+ def start(self,mode,d=7,k=3,name='alice'):
+  j={'mode':mode,'name':name,'R':list(map(hx,mul(k,G)))}
   if mode=='register':j['Q']=list(map(hx,mul(d,G)))
   r=self.post('start',j);self.assertEqual(r.status_code,200);return r.json
  def finish(self,p,d=7,k=3):return self.post('finish',{'id':p['id'],'s':hx((k+int(p['c'],16)*d)%N)})
@@ -59,4 +59,9 @@ class Tests(unittest.TestCase):
   self.register();old=self.start('login');new=self.start('login',k=4)
   self.assertEqual(self.finish(old).status_code,401)
   self.assertEqual(self.finish(new,k=4).status_code,200)
+ def test_case_sensitive_username(self):
+  self.assertEqual(self.finish(self.start('register',name='Alice')).status_code,200)
+  self.assertEqual(self.finish(self.start('login',name='alice')).status_code,401)
+  self.assertEqual(self.finish(self.start('register',d=8,name='alice'),8).status_code,200)
+  self.assertEqual(self.finish(self.start('login',name='Alice')).status_code,200)
 if __name__=='__main__':unittest.main()
