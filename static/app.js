@@ -12,15 +12,21 @@ function keyBytes(d){let b=new Uint8Array(32);for(let i=31;i>=0;i--){b[i]=Number
 const $=id=>document.getElementById(id);
 async function api(path,data){let r=await fetch('/api/'+path,{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':$('csrf').content},body:JSON.stringify(data)});let j=await r.json();if(!r.ok)throw Error(j.error||'Request failed');return j;}
 function download(bytes,name){let url=URL.createObjectURL(new Blob([bytes],{type:'application/octet-stream'}));let a=document.createElement('a');a.href=url;a.download=name+'.zkey';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);}
-async function run(mode){let d=0n,k=0n,bytes=null,backup=null;let input=$('key');$('register').disabled=$('login').disabled=true;$('status').textContent='Working…';try{
+async function run(mode){let d=0n,k=0n,bytes=null,backup=null;let input=$('key');$(mode).disabled=true;$('status').textContent='Working…';try{
  let name=$('name').value.trim().toLowerCase();if(!/^[a-z0-9_]{3,32}$/.test(name))throw Error('Use 3–32 letters, digits or underscores.');
  if(mode==='register'){d=randomScalar();backup=keyBytes(d);}else{let f=input.files[0];if(!f||f.size!==32)throw Error('Select a 32-byte ZKAuth key file.');bytes=new Uint8Array(await f.arrayBuffer());d=integer(bytes);if(d<=0n||d>=N)throw Error('Invalid key.');}
  k=randomScalar();let payload={mode,name,R:enc(mul(k))};if(mode==='register')payload.Q=enc(mul(d));let proof=await api('start',payload);if(!/^[0-9a-f]{64}$/.test(proof.c))throw Error('Invalid challenge');let c=BigInt('0x'+proof.c);if(c<=0n||c>=N)throw Error('Invalid challenge');let s=hx(mod(k+c*d,N));
  // Best effort: BigInt assignments release references, not guaranteed erasure.
- d=0n;k=0n;wipe(bytes);input.value='';
+ d=0n;k=0n;wipe(bytes);if(input)input.value='';
  if(mode==='register'){download(backup,name);wipe(backup);backup=null;}
- await api('finish',{id:proof.id,s});if(mode==='login'){location.assign('/dashboard');return;}$('status').textContent='Registered. Keep your downloaded key safe. Select it to sign in.';
- }catch(e){$('status').textContent=e.message;}finally{d=0n;k=0n;wipe(bytes);wipe(backup);input.value='';$('register').disabled=$('login').disabled=false;}}
-$('register')?.addEventListener('click',()=>run('register'));$('login')?.addEventListener('click',()=>run('login'));$('logout')?.addEventListener('click',async()=>{try{await api('logout',{});location.reload();}catch(e){$('status').textContent=e.message;}});
+ await api('finish',{id:proof.id,s});if(mode==='login'){location.assign('/dashboard');return;}$('status').textContent='Registered. Keep your downloaded key safe. Use the sign-in link below.';
+ }catch(e){$('status').textContent=e.message;}finally{d=0n;k=0n;wipe(bytes);wipe(backup);if(input)input.value='';$(mode).disabled=false;}}
+$('register')?.addEventListener('click',()=>run('register'));$('login')?.addEventListener('click',()=>run('login'));$('logout')?.addEventListener('click',async()=>{try{await api('logout',{});location.assign('/login');}catch(e){$('status').textContent=e.message;}});
 
-$('save-note')?.addEventListener('click',async()=>{try{await api('note',{body:$('note').value});$('status').textContent='Note saved.';}catch(e){$('status').textContent=e.message;}});
+
+let editing=null;
+function resetEditor(){editing=null;$('note-title').value='';$('note').value='';$('editor-title').textContent='New note';$('cancel-edit').hidden=true;}
+$('cancel-edit')?.addEventListener('click',resetEditor);
+$('save-note')?.addEventListener('click',async()=>{let b=$('save-note');b.disabled=true;try{await api('note',{action:editing?'update':'create',id:editing,title:$('note-title').value,body:$('note').value});location.reload();}catch(e){$('status').textContent=e.message;}finally{b.disabled=false;}});
+document.querySelectorAll('.edit-note').forEach(b=>b.addEventListener('click',()=>{let card=b.closest('.note-card');editing=card.dataset.id;$('note-title').value=card.querySelector('.note-title').textContent;$('note').value=card.querySelector('.note-body').textContent;$('editor-title').textContent='Edit note';$('cancel-edit').hidden=false;$('note-title').focus();}));
+document.querySelectorAll('.delete-note').forEach(b=>b.addEventListener('click',async()=>{if(!confirm('Delete this note permanently?'))return;b.disabled=true;try{await api('note',{action:'delete',id:b.closest('.note-card').dataset.id});location.reload();}catch(e){$('status').textContent=e.message;b.disabled=false;}}));
