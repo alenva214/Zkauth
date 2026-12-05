@@ -1,0 +1,26 @@
+'use strict';
+const P=2n**256n-2n**32n-977n,N=0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141n,G=[0x79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798n,0x483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8n];
+const mod=(x,m=P)=>(x%m+m)%m;
+function inv(x){let a=mod(x),b=P,u=1n,v=0n;while(b){let q=a/b;[a,b]=[b,a%b];[u,v]=[v,u-q*v];}if(a!==1n)throw Error('Invalid inverse');return mod(u);}
+function add(a,b){if(!a)return b;if(!b)return a;let [x,y]=a,[u,v]=b;if(x===u&&mod(y+v)===0n)return null;let m=mod(x===u?3n*x*x*inv(2n*y):(v-y)*inv(u-x));let z=mod(m*m-x-u);return [z,mod(m*(x-z)-y)];}
+function mul(k,a=G){let r=null;while(k){if(k&1n)r=add(r,a);a=add(a,a);k>>=1n;}return r;}
+const hx=x=>x.toString(16).padStart(64,'0'), enc=a=>a.map(hx);
+function integer(bytes){let x=0n;for(const b of bytes)x=(x<<8n)|BigInt(b);return x;}
+function wipe(bytes){if(bytes){crypto.getRandomValues(bytes);bytes.fill(0);}}
+function randomScalar(){let b=new Uint8Array(32);try{for(;;){crypto.getRandomValues(b);let x=integer(b);if(x>0n&&x<N)return x;}}finally{wipe(b);}}
+function keyBytes(d){let b=new Uint8Array(32);for(let i=31;i>=0;i--){b[i]=Number(d&255n);d>>=8n;}return b;}
+const $=id=>document.getElementById(id);
+async function api(path,data){let r=await fetch('/api/'+path,{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':$('csrf').content},body:JSON.stringify(data)});let j=await r.json();if(!r.ok)throw Error(j.error||'Request failed');return j;}
+function download(bytes,name){let url=URL.createObjectURL(new Blob([bytes],{type:'application/octet-stream'}));let a=document.createElement('a');a.href=url;a.download=name+'.zkey';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);}
+async function run(mode){let d=0n,k=0n,bytes=null,backup=null;let input=$('key');$('register').disabled=$('login').disabled=true;$('status').textContent='Working…';try{
+ let name=$('name').value.trim().toLowerCase();if(!/^[a-z0-9_]{3,32}$/.test(name))throw Error('Use 3–32 letters, digits or underscores.');
+ if(mode==='register'){d=randomScalar();backup=keyBytes(d);}else{let f=input.files[0];if(!f||f.size!==32)throw Error('Select a 32-byte ZKAuth key file.');bytes=new Uint8Array(await f.arrayBuffer());d=integer(bytes);if(d<=0n||d>=N)throw Error('Invalid key.');}
+ k=randomScalar();let payload={mode,name,R:enc(mul(k))};if(mode==='register')payload.Q=enc(mul(d));let proof=await api('start',payload);if(!/^[0-9a-f]{64}$/.test(proof.c))throw Error('Invalid challenge');let c=BigInt('0x'+proof.c);if(c<=0n||c>=N)throw Error('Invalid challenge');let s=hx(mod(k+c*d,N));
+ // Best effort: BigInt assignments release references, not guaranteed erasure.
+ d=0n;k=0n;wipe(bytes);input.value='';
+ if(mode==='register'){download(backup,name);wipe(backup);backup=null;}
+ await api('finish',{id:proof.id,s});if(mode==='login'){location.assign('/dashboard');return;}$('status').textContent='Registered. Keep your downloaded key safe. Select it to sign in.';
+ }catch(e){$('status').textContent=e.message;}finally{d=0n;k=0n;wipe(bytes);wipe(backup);input.value='';$('register').disabled=$('login').disabled=false;}}
+$('register')?.addEventListener('click',()=>run('register'));$('login')?.addEventListener('click',()=>run('login'));$('logout')?.addEventListener('click',async()=>{try{await api('logout',{});location.reload();}catch(e){$('status').textContent=e.message;}});
+
+$('save-note')?.addEventListener('click',async()=>{try{await api('note',{body:$('note').value});$('status').textContent='Note saved.';}catch(e){$('status').textContent=e.message;}});
