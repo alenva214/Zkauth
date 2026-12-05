@@ -1,4 +1,6 @@
 import os, sqlite3, secrets, time, re
+import psycopg
+from psycopg.rows import dict_row
 from flask import Flask, request, session, jsonify, render_template, redirect, url_for
 from werkzeug.middleware.proxy_fix import ProxyFix
 from contextlib import contextmanager
@@ -38,18 +40,39 @@ app.secret_key=os.environ.get('ZKAUTH_SECRET') or secrets.token_hex(32)
 if ON_RENDER: app.wsgi_app=ProxyFix(app.wsgi_app,x_for=1,x_proto=1)
 app.config.update(MAX_CONTENT_LENGTH=8192,SESSION_COOKIE_HTTPONLY=True,SESSION_COOKIE_SECURE=True,SESSION_COOKIE_SAMESITE='Strict',PERMANENT_SESSION_LIFETIME=1800)
 ORIGIN=os.environ.get('ZKAUTH_ORIGIN') or os.environ.get('RENDER_EXTERNAL_URL') or 'https://localhost:5000'
+DATABASE_URL=os.environ.get('DATABASE_URL')
+if ON_RENDER and not DATABASE_URL: raise RuntimeError('DATABASE_URL required')
 DB=os.environ.get('ZKAUTH_DB','zkauth.db')
 os.umask(0o077)
-os.makedirs(os.path.dirname(os.path.abspath(DB)),exist_ok=True)
+if not DATABASE_URL: os.makedirs(os.path.dirname(os.path.abspath(DB)),exist_ok=True)
+class PostgresConnection:
+ def __init__(self,c): self.c=c
+ def execute(self,sql,params=()):
+  if sql=='BEGIN IMMEDIATE':
+   # Serialize short write transactions to preserve single-use proofs and rate limits.
+   return self.c.execute('SELECT pg_advisory_xact_lock(81273491)')
+  return self.c.execute(sql.replace('?', '%s'),params)
+ def executescript(self,sql):
+  for statement in sql.split(';'):
+   if statement.strip(): self.c.execute(statement)
+
 @contextmanager
 def db():
+ if DATABASE_URL:
+  with psycopg.connect(DATABASE_URL,sslmode='require',connect_timeout=10,row_factory=dict_row,prepare_threshold=None,options='-c search_path=zkauth,pg_catalog') as c:
+   yield PostgresConnection(c)
+  return
  c=sqlite3.connect(DB,timeout=10);c.row_factory=sqlite3.Row
  try:
   with c: yield c
  finally: c.close()
 with db() as c:
- c.execute('PRAGMA journal_mode=WAL')
- c.executescript('CREATE TABLE IF NOT EXISTS users(name TEXT PRIMARY KEY,x TEXT,y TEXT); CREATE TABLE IF NOT EXISTS proofs(id TEXT PRIMARY KEY,sid TEXT,mode TEXT,name TEXT,x TEXT,y TEXT,rx TEXT,ry TEXT,c TEXT,expires REAL); CREATE TABLE IF NOT EXISTS rates(ip TEXT,t REAL); CREATE INDEX IF NOT EXISTS rates_idx ON rates(ip,t); CREATE TABLE IF NOT EXISTS auth_sessions(sid TEXT PRIMARY KEY,name TEXT NOT NULL,expires REAL NOT NULL); CREATE TABLE IF NOT EXISTS activity(name TEXT NOT NULL,t REAL NOT NULL,event TEXT NOT NULL); CREATE INDEX IF NOT EXISTS activity_idx ON activity(name,t); CREATE TABLE IF NOT EXISTS notes(name TEXT PRIMARY KEY,body TEXT NOT NULL);')
+ if DATABASE_URL:
+  c.execute('BEGIN IMMEDIATE')
+  c.execute('CREATE SCHEMA IF NOT EXISTS zkauth')
+  c.execute('REVOKE ALL ON SCHEMA zkauth FROM PUBLIC')
+ else: c.execute('PRAGMA journal_mode=WAL')
+ c.executescript('CREATE TABLE IF NOT EXISTS users(name TEXT PRIMARY KEY,x TEXT,y TEXT); CREATE TABLE IF NOT EXISTS proofs(id TEXT PRIMARY KEY,sid TEXT,mode TEXT,name TEXT,x TEXT,y TEXT,rx TEXT,ry TEXT,c TEXT,expires DOUBLE PRECISION); CREATE TABLE IF NOT EXISTS rates(ip TEXT,t DOUBLE PRECISION); CREATE INDEX IF NOT EXISTS rates_idx ON rates(ip,t); CREATE TABLE IF NOT EXISTS auth_sessions(sid TEXT PRIMARY KEY,name TEXT NOT NULL,expires DOUBLE PRECISION NOT NULL); CREATE TABLE IF NOT EXISTS activity(name TEXT NOT NULL,t DOUBLE PRECISION NOT NULL,event TEXT NOT NULL); CREATE INDEX IF NOT EXISTS activity_idx ON activity(name,t); CREATE TABLE IF NOT EXISTS notes(name TEXT PRIMARY KEY,body TEXT NOT NULL);')
 @app.after_request
 def headers(r):
  r.headers.update({'Content-Security-Policy':"default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','Permissions-Policy':'camera=(), microphone=(), geolocation=()'})
@@ -61,7 +84,7 @@ def guard():
   if request.headers.get('Origin')!=ORIGIN or not request.is_json or not session.get('sid') or request.headers.get('X-CSRF-Token')!=session.get('csrf'):return jsonify(error='Request rejected'),403
   with db() as c:
    c.execute('BEGIN IMMEDIATE'); now=time.time();c.execute('DELETE FROM rates WHERE t<?',(now-60,));ip=request.remote_addr or ''
-   if c.execute('SELECT count(*) FROM rates WHERE ip=?',(ip,)).fetchone()[0]>=30:return jsonify(error='Rate limit; retry later'),429
+   if c.execute('SELECT count(*) AS count FROM rates WHERE ip=?',(ip,)).fetchone()['count']>=30:return jsonify(error='Rate limit; retry later'),429
    c.execute('INSERT INTO rates VALUES (?,?)',(ip,now))
 def current_user():
  sid=session.get('sid')
@@ -113,7 +136,7 @@ def finish():
  if r['mode']=='register':
   try:
    with db() as c:c.execute('INSERT INTO users VALUES (?,?,?)',(r['name'],r['x'],r['y']))
-  except sqlite3.IntegrityError:return jsonify(error='Username unavailable'),409
+  except (sqlite3.IntegrityError,psycopg.errors.UniqueViolation):return jsonify(error='Username unavailable'),409
  else:
   old=session['sid'];new=secrets.token_hex(32)
   with db() as c:
