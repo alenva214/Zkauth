@@ -113,6 +113,14 @@ def auth_page():
  if current_user():return redirect(url_for('dashboard'))
  if 'sid' not in session:session['sid']=secrets.token_hex(32);session['csrf']=secrets.token_hex(32)
  return render_template('auth.html',csrf=session['csrf'],mode=request.path[1:])
+@app.post('/api/register/check')
+def register_check():
+ j=request.get_json()
+ name=j.get('name') if isinstance(j,dict) else None
+ if not isinstance(name,str) or not re.fullmatch('[a-zA-Z0-9_]{3,32}',name):return jsonify(error='Invalid username'),400
+ with db() as c:
+  if c.execute('SELECT name FROM users WHERE name=?',(name,)).fetchone():return jsonify(error='Username already taken. Choose another username.'),409
+ return jsonify(ok=True)
 @app.post('/api/start')
 def start():
  try:
@@ -121,7 +129,7 @@ def start():
   with db() as c:
    c.execute('BEGIN IMMEDIATE');c.execute('DELETE FROM proofs WHERE expires<?',(time.time(),));u=c.execute('SELECT * FROM users WHERE name=?',(name,)).fetchone()
    if mode=='register':
-    if u:return jsonify(error='Username unavailable'),409
+    if u:return jsonify(error='Username already taken. Choose another username.'),409
     Q=point(j['Q'])
    else:
     Q=point([u['x'],u['y']]) if u else G
@@ -150,7 +158,7 @@ def finish():
  if r['mode']=='register':
   try:
    with db() as c:c.execute('INSERT INTO users VALUES (?,?,?)',(r['name'],r['x'],r['y']))
-  except (sqlite3.IntegrityError,psycopg.errors.UniqueViolation):return jsonify(error='Username unavailable'),409
+  except (sqlite3.IntegrityError,psycopg.errors.UniqueViolation):return jsonify(error='Username already taken. Choose another username.'),409
  else:
   old=session['sid'];new=secrets.token_hex(32)
   with db() as c:
