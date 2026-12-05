@@ -14,7 +14,7 @@ async function api(path,data){let r=await fetch('/api/'+path,{method:'POST',head
 function download(bytes,name){let url=URL.createObjectURL(new Blob([bytes],{type:'application/octet-stream'}));let a=document.createElement('a');a.href=url;a.download=name+'.zkey';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);}
 async function run(mode){let d=0n,k=0n,bytes=null,backup=null;let input=$('key');$(mode).disabled=true;$('status').textContent='Working…';try{
  let name=$('name').value;if(!/^[a-zA-Z0-9_]{3,32}$/.test(name))throw Error('Use 3–32 letters, digits or underscores.');
- if(mode==='register'){d=randomScalar();backup=keyBytes(d);}else{let f=input.files[0];if(!f||f.size!==32)throw Error('Select a 32-byte ZKAuth key file.');bytes=new Uint8Array(await f.arrayBuffer());d=integer(bytes);if(d<=0n||d>=N)throw Error('Invalid key.');}
+ if(mode==='register'){await api('register/check',{name});d=randomScalar();backup=keyBytes(d);}else{let f=input.files[0];if(!f||f.size!==32)throw Error('Select a 32-byte ZKAuth key file.');bytes=new Uint8Array(await f.arrayBuffer());d=integer(bytes);if(d<=0n||d>=N)throw Error('Invalid key.');}
  k=randomScalar();let payload={mode,name,R:enc(mul(k))};if(mode==='register')payload.Q=enc(mul(d));let proof=await api('start',payload);if(!/^[0-9a-f]{64}$/.test(proof.c))throw Error('Invalid challenge');let c=BigInt('0x'+proof.c);if(c<=0n||c>=N)throw Error('Invalid challenge');let s=hx(mod(k+c*d,N));
  // Best effort: BigInt assignments release references, not guaranteed erasure.
  d=0n;k=0n;wipe(bytes);if(input)input.value='';
