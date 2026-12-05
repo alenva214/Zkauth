@@ -8,7 +8,7 @@ class Tests(unittest.TestCase):
  def setUp(self):
   self.client=app.test_client();self.client.get('/',base_url='https://localhost:5000')
   with db() as c:
-   for t in ('users','proofs','rates','auth_sessions','activity','notes'):c.execute('DELETE FROM '+t)
+   for t in ('users','proofs','rates','auth_sessions','activity','notes','user_notes'):c.execute('DELETE FROM '+t)
  def post(self,path,data):
   with self.client.session_transaction() as s:csrf=s['csrf']
   return self.client.post('/api/'+path,json=data,base_url='https://localhost:5000',headers={'Origin':'https://localhost:5000','X-CSRF-Token':csrf})
@@ -33,7 +33,20 @@ class Tests(unittest.TestCase):
   self.assertEqual(self.client.get('/api/account').status_code,401)
   self.register();self.assertEqual(self.finish(self.start('login')).status_code,200)
   self.assertEqual(self.post('note',{'body':'private note'}).status_code,200)
-  self.assertIn(b'private note',self.client.get('/dashboard').data)
+  self.assertIn(b'private note',self.client.get('/notes').data)
   self.assertEqual(self.post('logout',{}).status_code,200)
   self.assertEqual(self.client.get('/api/account').status_code,401)
+ def test_multiple_notes_and_ownership(self):
+  self.register();self.assertEqual(self.finish(self.start('login')).status_code,200)
+  one=self.post('note',{'title':'First','body':'alpha'}).json['id']
+  two=self.post('note',{'title':'Second','body':'beta'}).json['id']
+  self.assertNotEqual(one,two)
+  self.assertEqual(self.post('note',{'action':'update','id':one,'title':'Edited','body':'changed'}).status_code,200)
+  self.assertIn(b'changed',self.client.get('/notes').data)
+  self.assertEqual(self.post('note',{'action':'delete','id':two}).status_code,200)
+  with db() as c:
+   c.execute('INSERT INTO user_notes VALUES (?,?,?,?,?,?)',('other-note','bob','Secret','other private body',1,1))
+  self.assertNotIn(b'other private body',self.client.get('/notes').data)
+  self.assertEqual(self.post('note',{'action':'delete','id':'other-note'}).status_code,404)
+  self.assertEqual(self.post('note',{'action':'update','id':'other-note','title':'bad','body':'bad'}).status_code,404)
 if __name__=='__main__':unittest.main()
