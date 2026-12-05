@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: zkauth
+    runtime: python
+    plan: starter
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn --workers 1 --threads 4 --bind 0.0.0.0:$PORT app:app
+    healthCheckPath: /healthz
+    disk:
+      name: zkauth-data
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: ZKAUTH_SECRET
+        generateValue: true
+      - key: ZKAUTH_DB
+        value: /var/data/zkauth.db
