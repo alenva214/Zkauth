@@ -70,3 +70,8 @@ for(const [id,mode] of [['passkey-register','register'],['passkey-login','login'
  if(busy)return;busy=true;const buttons=['passkey-register','passkey-login','passkey-add','register','generate','login'].map($).filter(Boolean);const states=buttons.map(b=>b.disabled);buttons.forEach(b=>b.disabled=true);
  try{await passkey(mode);}catch(e){statusMessage(e.name==='NotSupportedError'?'This credential manager does not support Ed25519 passkeys. Use the key-file option.':e.name==='NotAllowedError'?'Passkey request cancelled, timed out or unavailable.':e.message,true);}finally{busy=false;buttons.forEach((b,i)=>b.disabled=states[i]);if(mode==='register')window.turnstile?.reset();}
 });
+
+$('file-add')?.addEventListener('click',async()=>{
+ if(busy)return;busy=true;const b=$('file-add');b.disabled=true;let bytes;
+ try{const name=b.dataset.name;const pair=await crypto.subtle.generateKey('Ed25519',true,['sign','verify']);bytes=new Uint8Array(await crypto.subtle.exportKey('pkcs8',pair.privateKey));const public_key=hex(await crypto.subtle.exportKey('raw',pair.publicKey));const p=await api('start',{mode:'add',name,public_key});validate(p,name,'add');const signature=await sign(pair.privateKey,p.message);download(bytes,name);await api('finish',{id:p.id,signature});statusMessage('Backup key registered. Keep your file safe.');}catch(e){statusMessage(errorMessage(e),true);}finally{bytes?.fill(0);busy=false;b.disabled=false;}
+});
