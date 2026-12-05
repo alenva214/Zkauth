@@ -73,6 +73,12 @@ with db() as c:
   c.execute('REVOKE ALL ON SCHEMA zkauth FROM PUBLIC')
  else: c.execute('PRAGMA journal_mode=WAL')
  c.executescript('CREATE TABLE IF NOT EXISTS users(name TEXT PRIMARY KEY,x TEXT,y TEXT); CREATE TABLE IF NOT EXISTS proofs(id TEXT PRIMARY KEY,sid TEXT,mode TEXT,name TEXT,x TEXT,y TEXT,rx TEXT,ry TEXT,c TEXT,expires DOUBLE PRECISION); CREATE TABLE IF NOT EXISTS rates(ip TEXT,t DOUBLE PRECISION); CREATE INDEX IF NOT EXISTS rates_idx ON rates(ip,t); CREATE TABLE IF NOT EXISTS auth_sessions(sid TEXT PRIMARY KEY,name TEXT NOT NULL,expires DOUBLE PRECISION NOT NULL); CREATE TABLE IF NOT EXISTS activity(name TEXT NOT NULL,t DOUBLE PRECISION NOT NULL,event TEXT NOT NULL); CREATE INDEX IF NOT EXISTS activity_idx ON activity(name,t); CREATE TABLE IF NOT EXISTS notes(name TEXT PRIMARY KEY,body TEXT NOT NULL);')
+with db() as c:
+ c.execute('BEGIN IMMEDIATE')
+ c.execute('CREATE TABLE IF NOT EXISTS user_notes(id TEXT PRIMARY KEY, name TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL, created DOUBLE PRECISION NOT NULL, updated DOUBLE PRECISION NOT NULL)')
+ c.execute('CREATE INDEX IF NOT EXISTS user_notes_owner ON user_notes(name,updated)')
+ c.execute("INSERT INTO user_notes SELECT 'legacy-' || name,name,'Previous note',body,0,0 FROM notes WHERE body<>'' ON CONFLICT(id) DO NOTHING")
+ c.execute("DELETE FROM notes WHERE body<>''")
 @app.after_request
 def headers(r):
  r.headers.update({'Content-Security-Policy':"default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','Permissions-Policy':'camera=(), microphone=(), geolocation=()'})
@@ -101,6 +107,12 @@ def index():
  if current_user():return redirect(url_for('dashboard'))
  if 'sid' not in session:session['sid']=secrets.token_hex(32);session['csrf']=secrets.token_hex(32)
  return render_template('index.html',csrf=session['csrf'],user='')
+@app.get('/register')
+@app.get('/login')
+def auth_page():
+ if current_user():return redirect(url_for('dashboard'))
+ if 'sid' not in session:session['sid']=secrets.token_hex(32);session['csrf']=secrets.token_hex(32)
+ return render_template('auth.html',csrf=session['csrf'],mode=request.path[1:])
 @app.post('/api/start')
 def start():
  try:
@@ -156,20 +168,39 @@ def account():
  user=current_user()
  if not user:return jsonify(error='Unauthorized'),401
  return jsonify(user=user)
+def stamp(t):
+ return datetime.fromtimestamp(t,timezone.utc).strftime('%d %b %Y, %H:%M UTC') if t else 'Unknown (legacy note)'
 @app.get('/dashboard')
+@app.get('/notes')
+@app.get('/activity')
 def dashboard():
  user=current_user()
- if not user:return redirect(url_for('index'))
+ if not user:return redirect('/login')
  with db() as c:
-  note=c.execute('SELECT body FROM notes WHERE name=?',(user,)).fetchone()
+  notes=c.execute('SELECT * FROM user_notes WHERE name=? ORDER BY updated DESC,id',(user,)).fetchall()
   events=c.execute('SELECT t,event FROM activity WHERE name=? ORDER BY t DESC LIMIT 10',(user,)).fetchall()
- return render_template('dashboard.html',user=user,csrf=session['csrf'],note=note['body'] if note else '',events=[(datetime.fromtimestamp(e['t'],timezone.utc).strftime('%Y-%m-%d %H:%M UTC'),e['event']) for e in events])
+ return render_template('dashboard.html',user=user,csrf=session['csrf'],notes=notes,stamp=stamp,page=request.path[1:],events=[(stamp(e['t']),e['event']) for e in events])
 @app.post('/api/note')
 def note():
  user=current_user()
  if not user:return jsonify(error='Unauthorized'),401
- j=request.get_json();body=j.get('body') if isinstance(j,dict) else None
- if not isinstance(body,str) or len(body)>2000:return jsonify(error='Invalid note'),400
- with db() as c:c.execute('INSERT INTO notes VALUES (?,?) ON CONFLICT(name) DO UPDATE SET body=excluded.body',(user,body))
- return jsonify(ok=True)
+ j=request.get_json()
+ if not isinstance(j,dict):return jsonify(error='Invalid note'),400
+ action=j.get('action','create'); nid=j.get('id')
+ if action not in ('create','update','delete'):return jsonify(error='Invalid action'),400
+ if action!='create' and (not isinstance(nid,str) or len(nid)>100):return jsonify(error='Invalid note ID'),400
+ if action!='delete':
+  title=j.get('title','Untitled');body=j.get('body')
+  if not isinstance(title,str) or not title.strip() or len(title)>120 or not isinstance(body,str) or not body.strip() or len(body)>2000:return jsonify(error='Enter a title and note (maximum 2000 characters)'),400
+ with db() as c:
+  c.execute('BEGIN IMMEDIATE')
+  if action=='create':
+   if c.execute('SELECT count(*) AS count FROM user_notes WHERE name=?',(user,)).fetchone()['count']>=200:return jsonify(error='Note limit reached'),409
+   nid=secrets.token_hex(16);now=time.time()
+   c.execute('INSERT INTO user_notes VALUES (?,?,?,?,?,?)',(nid,user,title.strip(),body,now,now))
+  else:
+   if action=='update':r=c.execute('UPDATE user_notes SET title=?,body=?,updated=? WHERE id=? AND name=?',(title.strip(),body,time.time(),nid,user))
+   else:r=c.execute('DELETE FROM user_notes WHERE id=? AND name=?',(nid,user))
+   if not r.rowcount:return jsonify(error='Note not found'),404
+ return jsonify(ok=True,id=nid)
 if __name__=='__main__':app.run(host='127.0.0.1',port=5000,ssl_context='adhoc',debug=False)
