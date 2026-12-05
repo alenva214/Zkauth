@@ -312,4 +312,8 @@ def passkey_finish():
   return jsonify(error='Passkey verification failed. Try again or use your key file.'),401
  return jsonify(ok=True)
 
+@app.get('/compatibility')
+def compatibility():
+ if 'sid' not in session:session['sid']=secrets.token_hex(32);session['csrf']=secrets.token_hex(32)
+ return render_template('compat.html',csrf=session['csrf'],user=current_user() or '')
 if __name__=='__main__':app.run(host='127.0.0.1',port=5000,ssl_context='adhoc',debug=False)
