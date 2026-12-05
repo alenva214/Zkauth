@@ -1,4 +1,6 @@
-import os, sqlite3, secrets, time, re
+import os, sqlite3, secrets, time, re, json
+from urllib.request import urlopen, Request
+from urllib.parse import urlencode, urlparse
 import psycopg
 from psycopg.rows import dict_row
 from flask import Flask, request, session, jsonify, render_template, redirect, url_for
@@ -40,6 +42,17 @@ app.secret_key=os.environ.get('ZKAUTH_SECRET') or secrets.token_hex(32)
 if ON_RENDER: app.wsgi_app=ProxyFix(app.wsgi_app,x_for=1,x_proto=1)
 app.config.update(MAX_CONTENT_LENGTH=8192,SESSION_COOKIE_HTTPONLY=True,SESSION_COOKIE_SECURE=True,SESSION_COOKIE_SAMESITE='Strict',PERMANENT_SESSION_LIFETIME=1800)
 ORIGIN=os.environ.get('ZKAUTH_ORIGIN') or os.environ.get('RENDER_EXTERNAL_URL') or 'https://localhost:5000'
+TURNSTILE_SITE_KEY=os.environ.get('TURNSTILE_SITE_KEY')
+TURNSTILE_SECRET_KEY=os.environ.get('TURNSTILE_SECRET_KEY')
+if ON_RENDER and not (TURNSTILE_SITE_KEY and TURNSTILE_SECRET_KEY):raise RuntimeError('Turnstile keys required')
+def verify_captcha(token):
+ if not TURNSTILE_SECRET_KEY or not isinstance(token,str) or not 1<=len(token)<=2048:return False
+ try:
+  data=urlencode({'secret':TURNSTILE_SECRET_KEY,'response':token}).encode()
+  with urlopen(Request('https://challenges.cloudflare.com/turnstile/v0/siteverify',data=data),timeout=8) as response:
+   result=json.load(response)
+  return result.get('success') is True and result.get('hostname')==urlparse(ORIGIN).hostname and result.get('action')=='register'
+ except (OSError,ValueError):return False
 DATABASE_URL=os.environ.get('DATABASE_URL')
 if ON_RENDER and not DATABASE_URL: raise RuntimeError('DATABASE_URL required')
 DB=os.environ.get('ZKAUTH_DB','zkauth.db')
@@ -76,12 +89,15 @@ with db() as c:
 with db() as c:
  c.execute('BEGIN IMMEDIATE')
  c.execute('CREATE TABLE IF NOT EXISTS user_notes(id TEXT PRIMARY KEY, name TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL, created DOUBLE PRECISION NOT NULL, updated DOUBLE PRECISION NOT NULL)')
+ c.execute('CREATE TABLE IF NOT EXISTS registration_grants(sid TEXT PRIMARY KEY, name TEXT NOT NULL, token TEXT NOT NULL, expires DOUBLE PRECISION NOT NULL)')
  c.execute('CREATE INDEX IF NOT EXISTS user_notes_owner ON user_notes(name,updated)')
  c.execute("INSERT INTO user_notes SELECT 'legacy-' || name,name,'Previous note',body,0,0 FROM notes WHERE body<>'' ON CONFLICT(id) DO NOTHING")
  c.execute("DELETE FROM notes WHERE body<>''")
 @app.after_request
 def headers(r):
  r.headers.update({'Content-Security-Policy':"default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','Permissions-Policy':'camera=(), microphone=(), geolocation=()'})
+ if request.path=='/register':
+  r.headers['Content-Security-Policy']=r.headers['Content-Security-Policy'].replace("script-src 'self'","script-src 'self' https://challenges.cloudflare.com")+"; frame-src https://challenges.cloudflare.com"
  if ON_RENDER: r.headers['Strict-Transport-Security']='max-age=31536000'
  return r
 @app.before_request
@@ -112,26 +128,38 @@ def index():
 def auth_page():
  if current_user():return redirect(url_for('dashboard'))
  if 'sid' not in session:session['sid']=secrets.token_hex(32);session['csrf']=secrets.token_hex(32)
- return render_template('auth.html',csrf=session['csrf'],mode=request.path[1:])
+ return render_template('auth.html',csrf=session['csrf'],mode=request.path[1:],turnstile_site_key=TURNSTILE_SITE_KEY)
 @app.post('/api/register/check')
 def register_check():
  j=request.get_json()
  name=j.get('name') if isinstance(j,dict) else None
  if not isinstance(name,str) or not re.fullmatch('[a-zA-Z0-9_]{3,32}',name):return jsonify(error='Invalid username'),400
+ if not verify_captcha(j.get('captcha')):return jsonify(error='Human verification failed. Please retry.'),403
  with db() as c:
+  c.execute('BEGIN IMMEDIATE')
+  c.execute('DELETE FROM registration_grants WHERE expires<=? OR sid=?',(time.time(),session['sid']))
   if c.execute('SELECT name FROM users WHERE name=?',(name,)).fetchone():return jsonify(error='Username already taken. Choose another username.'),409
- return jsonify(ok=True)
+  grant=secrets.token_hex(32)
+  c.execute('INSERT INTO registration_grants VALUES (?,?,?,?)',(session['sid'],name,grant,time.time()+120))
+ return jsonify(ok=True,grant=grant)
 @app.post('/api/start')
 def start():
  try:
   j=request.get_json(); name=j['name'];mode=j['mode']; R=point(j['R'])
   if not isinstance(name,str) or not re.fullmatch('[a-zA-Z0-9_]{3,32}',name) or mode not in ('register','login'):raise ValueError()
   with db() as c:
-   c.execute('BEGIN IMMEDIATE');c.execute('DELETE FROM proofs WHERE expires<?',(time.time(),));u=c.execute('SELECT * FROM users WHERE name=?',(name,)).fetchone()
+   c.execute('BEGIN IMMEDIATE');c.execute('DELETE FROM proofs WHERE expires<?',(time.time(),))
    if mode=='register':
+    grant=j.get('grant')
+    if not isinstance(grant,str):return jsonify(error='Human verification required'),403
+    row=c.execute('SELECT token FROM registration_grants WHERE sid=? AND name=? AND expires>?',(session['sid'],name,time.time())).fetchone()
+    if not row or not secrets.compare_digest(row['token'],grant):return jsonify(error='Human verification required'),403
+    c.execute('DELETE FROM registration_grants WHERE sid=?',(session['sid'],))
+    u=c.execute('SELECT * FROM users WHERE name=?',(name,)).fetchone()
     if u:return jsonify(error='Username already taken. Choose another username.'),409
     Q=point(j['Q'])
    else:
+    u=c.execute('SELECT * FROM users WHERE name=?',(name,)).fetchone()
     Q=point([u['x'],u['y']]) if u else G
     if not u: mode='dummy'
    c.execute('DELETE FROM proofs WHERE sid=?',(session['sid'],))
