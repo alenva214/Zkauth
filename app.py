@@ -125,12 +125,13 @@ def start():
     if u:return jsonify(error='Username unavailable'),409
     Q=point(j['Q'])
    else:
-    if not u:return jsonify(error='Authentication failed'),401
-    Q=point([u['x'],u['y']])
+    Q=point([u['x'],u['y']]) if u else G
+    if not u: mode='dummy'
    c.execute('DELETE FROM proofs WHERE sid=?',(session['sid'],))
    pid=secrets.token_hex(32);challenge=secrets.randbelow(N-1)+1
-   c.execute('INSERT INTO proofs VALUES (?,?,?,?,?,?,?,?,?,?)',(pid,session['sid'],mode,name,*map(hx,Q),*map(hx,R),hx(challenge),time.time()+60))
-  return jsonify(id=pid,c=hx(challenge))
+   expires=time.time()+60
+   c.execute('INSERT INTO proofs VALUES (?,?,?,?,?,?,?,?,?,?)',(pid,session['sid'],mode,name,*map(hx,Q),*map(hx,R),hx(challenge),expires))
+  return jsonify(id=pid,c=hx(challenge),remaining_ms=max(0,int((expires-time.time())*1000)))
  except (ValueError,KeyError,TypeError):return jsonify(error='Invalid input'),400
 @app.post('/api/finish')
 def finish():
@@ -143,7 +144,9 @@ def finish():
  # commit consumption before verification, including invalid responses
  try:
   s=scalar(j['s'],N);Q=point([r['x'],r['y']]);R=point([r['rx'],r['ry']]);challenge=scalar(r['c'],N)
-  if r['expires']<time.time() or mul(s,G)!=add(R,mul(challenge,Q)):raise ValueError()
+  if r['expires']<=time.time():return jsonify(error='Challenge expired. Generate a new challenge.'),401
+  valid=mul(s,G)==add(R,mul(challenge,Q))
+  if not valid or r['mode']=='dummy':raise ValueError()
  except (ValueError,KeyError,TypeError):return jsonify(error='Authentication failed'),401
  if r['mode']=='register':
   try:
