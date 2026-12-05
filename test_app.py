@@ -49,4 +49,14 @@ class Tests(unittest.TestCase):
   self.assertNotIn(b'other private body',self.client.get('/notes').data)
   self.assertEqual(self.post('note',{'action':'delete','id':'other-note'}).status_code,404)
   self.assertEqual(self.post('note',{'action':'update','id':'other-note','title':'bad','body':'bad'}).status_code,404)
+ def test_unknown_user_challenge(self):
+  p=self.start('login')
+  self.assertIn('remaining_ms',p)
+  # Dummy public point is G: even a mathematically valid proof for d=1 must fail.
+  self.assertEqual(self.finish(p,1).status_code,401)
+  self.assertEqual(self.client.get('/api/account').status_code,401)
+ def test_regenerate_invalidates_old(self):
+  self.register();old=self.start('login');new=self.start('login',k=4)
+  self.assertEqual(self.finish(old).status_code,401)
+  self.assertEqual(self.finish(new,k=4).status_code,200)
 if __name__=='__main__':unittest.main()
